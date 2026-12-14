@@ -61,6 +61,12 @@ def checked(value, pattern):
     require(isinstance(value, str) and pattern.fullmatch(value))
 
 
+@lru_cache(maxsize=8192)
+def validate_release(name, version):
+    checked(name, PACKAGE)
+    checked(version, VERSION)
+
+
 def token(value):
     require(isinstance(value, str) and value)
     try:
@@ -150,11 +156,11 @@ def validate(operation, body):
         require(isinstance(body["packages"], list))
         seen = set()
         for item in body["packages"]:
-            fields(item, "package", "version")
-            checked(item["package"], PACKAGE)
-            checked(item["version"], VERSION)
-            require(item["package"] not in seen)
-            seen.add(item["package"])
+            require(isinstance(item, dict) and len(item) == 2)
+            name, version = item.get("package"), item.get("version")
+            require(isinstance(name, str) and isinstance(version, str) and name not in seen)
+            validate_release(name, version)
+            seen.add(name)
     elif operation == "changes":
         require(2 <= len(body) and body.keys() <= {"criticality", "windows", "day"})
         if "criticality" in body:
