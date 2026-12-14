@@ -1,0 +1,250 @@
+"""Durable, ordered command history. All public calls hold the service lock."""
+
+import base64
+import binascii
+from concurrent.futures import ProcessPoolExecutor
+from functools import lru_cache
+import hashlib
+import json
+import multiprocessing
+import sqlite3
+import zlib
+
+from contract import Refusal, decode, encode, fields, require, reset, validate
+from fleet import Fleet
+
+LEGACY_WRITERS = {"tokens": "ops", "releases": "feed", "advisories": "feed",
+                  "exploited": "feed", "scans": "scanner", "changes": "ops", "plans": "ops"}
+WRITERS = {operation: (role,) for operation, role in LEGACY_WRITERS.items()}
+WRITERS.update(yanks=("feed",), freezes=("ops", "team"))
+LEGACY = "exposure-v1"
+FORMAT = "exposure-v2"
+
+
+@lru_cache(maxsize=32768)
+def row_bytes(legacy, ecosystem, package, version, deployment_id):
+    row = {"package": package, "version": version}
+    if not legacy:
+        row["ecosystem"] = ecosystem
+    if deployment_id is not None:
+        row["deployment_id"] = deployment_id
+    return encode(row)
+
+
+def response_bytes(result, legacy=False):
+    """Serialize repeated inventory and upgrade rows once across the history."""
+    if "deployment" in result or "plan" in result:
+        kind, items = ("deployment", "packages") if "deployment" in result else ("plan", "upgrades")
+        value = result[kind]
+        shell = encode({kind: {**value, items: []}})
+        # The only other array here, deployment windows, is non-empty.
+        rows = [row_bytes(legacy, row["ecosystem"], row["package"], row["version"],
+                          row.get("deployment_id")) for row in value[items]]
+        return shell.replace(b"[]", b"[" + b",".join(rows) + b"]", 1)
+    if legacy:
+        for kind in ("release", "advisory"):
+            if kind in result:
+                return encode({kind: {k: v for k, v in result[kind].items() if k != "ecosystem"}})
+    return encode(result)
+
+
+def pack(data):
+    return base64.b64encode(zlib.compress(data, 1))
+
+
+def unpack(record):
+    stream = zlib.decompressobj()
+    compressed = base64.b64decode(record, validate=True)
+    require(base64.b64encode(compressed) == record)
+    data = stream.decompress(compressed)
+    require(stream.eof and not stream.unused_data)
+    return data
+
+
+def parse_entry(record):
+    parts = unpack(record).split(b"\n")
+    legacy = len(parts) == 3
+    if legacy:
+        request, status, answer = parts
+    else:
+        caller, request, status, answer = parts
+    # Exact re-encoding also rules out repeated object keys, which cannot
+    # survive a JSON object round trip.
+    operation, resource, key, body = json.loads(request)
+    require(request == encode([operation, resource, key, body]))
+    require(operation in WRITERS and isinstance(key, str) and 1 <= len(key) <= 200)
+    if legacy:
+        actor = (LEGACY_WRITERS[operation], None)
+    else:
+        role, team = json.loads(caller)
+        require(caller == encode([role, team]) and role in WRITERS[operation])
+        require(isinstance(team, str) if role == "team" else team is None)
+        actor = (role, team)
+    if operation not in ("exploited", "scans", "changes"):
+        require(resource is None)
+    command = validate(operation, body, legacy)
+    # Only compact commands and answer fingerprints need to cross the process
+    # boundary. The original bytes remain in the ordered compressed records.
+    return legacy, actor, operation, resource, key, command, status, hashlib.sha256(answer).digest()
+
+
+def parse_batch(batch):
+    try:
+        return [parse_entry(record) for record in batch]
+    except Refusal:
+        raise ValueError("invalid record") from None
+
+
+def entries(records):
+    # For large transfers pipeline independent decoding on the second CPU.
+    # Keep at most two batches in flight. State checks and all mutations
+    # stay on the caller in the exact order of the journal.
+    if len(records) < 4096:
+        yield from map(parse_entry, records)
+        return
+    with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn")) as pool:
+        pending = None
+        for offset in range(0, len(records), 256):
+            future = pool.submit(parse_batch, records[offset:offset + 256])
+            if pending is not None:
+                yield from pending.result()
+            pending = future
+        yield from pending.result()
+
+
+class History:
+    def __init__(self, seed=None, original=None):
+        self.fleet = Fleet(seed)
+        self.retries = {}
+        self.records = []
+        self.checksum = hashlib.sha256(FORMAT.encode())
+        if seed is not None:
+            self.append(original if original is not None else pack(encode(seed)))
+
+    def append(self, record):
+        self.checksum.update(b"\n")
+        self.checksum.update(record)
+        self.records.append(record)
+
+    def export(self):
+        # Entries are already base64; joining does not require another JSON
+        # serialization pass over the entire history.
+        records = b",".join(b'"' + record + b'"' for record in self.records)
+        return (b'{"format":"' + FORMAT.encode() + b'","sha256":"' +
+                self.checksum.hexdigest().encode() + b'","records":[' + records + b']}')
+
+    def decide(self, actor, operation, resource, body):
+        try:
+            return self.fleet.execute(actor, operation, resource, body)
+        except Refusal as error:
+            return error.response()
+
+    def run(self, actor, operation, resource, key, body):
+        command = validate(operation, body)
+        request = encode([operation, resource, key, body])
+        identity = (actor, key)
+        if identity in self.retries:
+            original, status, answer = unpack(self.retries[identity]).split(b"\n")[-3:]
+            if original != request:
+                raise Refusal(409, "idempotency_key_reuse")
+            return int(status), answer, None
+
+        status, result = self.decide(actor, operation, resource, command)
+        answer = response_bytes(result)
+        record = pack(b"\n".join((encode(actor), request, str(status).encode(), answer)))
+        self.retries[identity] = record
+        self.append(record)
+        return status, answer, record
+
+    @classmethod
+    def restore(cls, records, source=FORMAT):
+        if not records:
+            return cls()
+        first = records[0]
+        seed_data = unpack(first)
+        seed = decode(seed_data)
+        reset(seed)
+        require(encode(seed) == seed_data)
+        history = cls(seed, first)
+        # Legacy records must form a prefix. The logical caller of each
+        # original route was unique. New records store it explicitly.
+        modern = False
+        for index, entry in enumerate(entries(records[1:]), 1):
+            legacy, actor, operation, resource, key, command, status, fingerprint = entry
+            if legacy:
+                require(not modern)
+            else:
+                require(source == FORMAT)
+                modern = True
+            require(actor in history.fleet.tokens)
+            identity = (actor, key)
+            require(identity not in history.retries)
+            history.fleet.check_path(operation, resource)
+            # Replay even plan decisions. Comparing the exact wire bytes rejects
+            # type coercions, duplicate fields and alternate status spellings.
+            actual, result = history.decide(actor, operation, resource, command)
+            require(status == str(actual).encode())
+            require(fingerprint == hashlib.sha256(response_bytes(result, legacy)).digest())
+            history.retries[identity] = records[index]
+            history.append(records[index])
+        return history
+
+    @classmethod
+    def imported(cls, document):
+        fields(document, "format", "sha256", "records")
+        source = document["format"]
+        require(source in (FORMAT, LEGACY) and isinstance(document["records"], list))
+        require(all(isinstance(item, str) for item in document["records"]))
+        records = [item.encode("ascii") for item in document["records"]]
+        digest = hashlib.sha256(source.encode())
+        for record in records:
+            digest.update(b"\n")
+            digest.update(record)
+        require(digest.hexdigest() == document["sha256"])
+        return cls.restore(records, source)
+
+
+class Store:
+    def __init__(self, location):
+        self.db = sqlite3.connect(location, check_same_thread=False)
+        self.db.execute("PRAGMA journal_mode = WAL")
+        self.db.execute("PRAGMA synchronous = FULL")
+        self.db.execute("CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY, record BLOB)")
+        self.reload()
+
+    def reload(self):
+        rows = self.db.execute("SELECT record FROM events ORDER BY seq")
+        self.history = History.restore([row[0] for row in rows])
+
+    @staticmethod
+    def candidate(operation, document):
+        if operation == "reset":
+            reset(document)
+            return History(document)
+        try:
+            return History.imported(document)
+        except (Refusal, ValueError, TypeError, KeyError, IndexError, zlib.error,
+                binascii.Error, RecursionError):
+            raise Refusal(422, "validation_failed") from None
+
+    def replace(self, candidate):
+        with self.db:
+            self.db.execute("DELETE FROM events")
+            self.db.executemany("INSERT INTO events(record) VALUES (?)",
+                                ((row,) for row in candidate.records))
+        self.history = candidate
+        return 204, b""
+
+    def write(self, actor, operation, resource, key, body):
+        try:
+            status, answer, record = self.history.run(actor, operation, resource, key, body)
+            if record is not None:
+                with self.db:
+                    self.db.execute("INSERT INTO events(record) VALUES (?)", (record,))
+            return status, answer
+        except Refusal:
+            raise
+        except Exception:
+            # Never let a reader observe memory ahead of durable storage.
+            self.reload()
+            raise
