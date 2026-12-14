@@ -3,7 +3,6 @@
 import json
 import re
 from functools import lru_cache
-from urllib.parse import parse_qs
 
 from versions import ECOSYSTEMS, bounds, version_key
 
@@ -122,8 +121,18 @@ def package_fields(item, legacy, *names):
     return "plain"
 
 
-def validate(operation, body, legacy=False):
+def validate_range(eco, interval):
+    fields(interval, "introduced", "fixed")
+    for endpoint in interval.values():
+        if endpoint is not None:
+            require(isinstance(endpoint, str) and version_key(eco, endpoint) is not None)
+    lo, hi = bounds(eco, interval)
+    require(lo < hi)
+
+
+def validate(operation, body, generation=3):
     """Return the validated command, leaving the original wire body intact."""
+    legacy = generation == 1
     require(isinstance(body, dict))
     integer(body.get("day"))
     if operation == "tokens":
@@ -135,7 +144,20 @@ def validate(operation, body, legacy=False):
             checked(body["team_id"], ID)
         token(body["token"])
     elif operation in ("releases", "yanks"):
-        eco = package_fields(body, legacy, "day", "version")
+        if generation == 3 and operation == "releases" and "requires" in body:
+            eco = package_fields(body, legacy, "day", "version", "requires")
+            requirements = body["requires"]
+            require(isinstance(requirements, list) and len(requirements) <= 10)
+            seen = set()
+            for item in requirements:
+                fields(item, "package", "range")
+                name = item["package"]
+                checked(name, PACKAGE)
+                require(name != body["package"] and name not in seen)
+                seen.add(name)
+                validate_range(eco, item["range"])
+        else:
+            eco = package_fields(body, legacy, "day", "version")
         require(isinstance(body["package"], str) and isinstance(body["version"], str))
         validate_release(eco, body["package"], body["version"])
     elif operation == "advisories":
@@ -147,12 +169,7 @@ def validate(operation, body, legacy=False):
         ranges = body["ranges"]
         require(isinstance(ranges, list) and 1 <= len(ranges) <= 10)
         for interval in ranges:
-            fields(interval, "introduced", "fixed")
-            for endpoint in interval.values():
-                if endpoint is not None:
-                    require(isinstance(endpoint, str) and version_key(eco, endpoint) is not None)
-            lo, hi = bounds(eco, interval)
-            require(lo < hi)
+            validate_range(eco, interval)
     elif operation == "exploited":
         fields(body, "day")
     elif operation == "scans":
@@ -192,9 +209,21 @@ def validate(operation, body, legacy=False):
     return body
 
 
-def exposure_query(query):
-    params = parse_qs(query, keep_blank_values=True)
-    require(all(len(vals) == 1 for vals in params.values()))
+def as_of(params, fleet):
+    if "as_of" not in params:
+        return fleet.day
+    values = params["as_of"]
+    require(len(values) == 1)
+    checked(values[0], re.compile("[0-9]+"))
+    digits = values[0].lstrip("0") or "0"
+    require(len(digits) <= len(str(fleet.day)))
+    day = int(digits)
+    require(fleet.floor <= day <= fleet.day)
+    return day
+
+
+def exposure_query(params):
+    require(all(len(vals) == 1 for key, vals in params.items() if key != "as_of"))
     dep = params.get("deployment_id", [None])[0]
     limit = params.get("limit", ["100"])[0]
     checked(limit, re.compile("[0-9]+"))

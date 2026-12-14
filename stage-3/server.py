@@ -5,9 +5,9 @@ import threading
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import parse_qs, unquote
 
-from contract import Refusal, decode, encode, exposure_query, require
+from contract import Refusal, as_of, decode, encode, exposure_query, require
 from journal import Store, WRITERS
 
 DASHBOARD = Path(__file__).with_name("dashboard.html").read_bytes()
@@ -78,14 +78,17 @@ class Service:
                 return self.store.write((role, team), operation, resource, keys[0], body)
 
             require(not raw)
+            params = parse_qs(query, keep_blank_values=True)
             if operation == "deployment":
-                result = {"deployment": fleet.deployments[resource].record()}
+                deployment = fleet.deployments[resource].at(as_of(params, fleet))
+                result = {"deployment": deployment.record()}
             elif operation == "advisory":
                 result = {"advisory": fleet.advisories[resource].record}
             elif operation == "summary":
-                result = fleet.summary()
+                result = fleet.summary(as_of(params, fleet))
             else:
-                result = fleet.exposures(team, *exposure_query(query))
+                page = exposure_query(params)
+                result = fleet.exposures(team, *page, day=as_of(params, fleet))
             return 200, encode(result)
 
 

@@ -78,6 +78,7 @@ def package_row(name, version):
 class Package:
     ecosystem: str
     releases: dict = field(default_factory=dict)  # semantic key -> published spelling
+    requires: dict = field(default_factory=dict)  # semantic key -> package bounds
     yanked: set = field(default_factory=set)
     notices: dict = field(default_factory=dict)
     matches: dict = field(default_factory=dict)
@@ -96,14 +97,64 @@ class Package:
         return self.matches[text]
 
 
-@dataclass
-class Deployment:
+@dataclass(slots=True)
+class Inventory:
+    """A day's read model. Writers replace dictionaries shared with older days."""
     config: dict
     versions: dict = field(default_factory=dict)
     last_scan: int | None = None
     openings: dict = field(default_factory=dict)
 
+    def deadlines(self, ecosystem=None):
+        return {aid: due for name, (profile, dates) in self.openings.items()
+                if ecosystem is None or ecosystem == name[0]
+                for aid, due in zip(profile.ids, dates)}
+
+    def record(self):
+        packages = [package_row(name, self.versions[name]) for name in sorted(self.versions)]
+        return {**self.config, "packages": packages, "last_scan_day": self.last_scan}
+
+    def via(self, catalog):
+        # Only the presence of an edge matters here, even for a broken range.
+        graph = {}
+        roots = set(self.versions)
+        for name, version in self.versions.items():
+            required = catalog[name].requires.get(version_key(name[0], version), ())
+            graph[name] = [other for other in required if other in self.versions]
+            roots.difference_update(graph[name])
+        paths = {name: [] for name in graph}
+        for root in sorted(roots):
+            pending = [root]
+            seen = set()
+            while pending:
+                current = pending.pop()
+                if current not in seen:
+                    seen.add(current)
+                    paths[current].append(root[1])
+                    pending.extend(graph[current])
+        return paths
+
+
+@dataclass
+class Deployment(Inventory):
     freezes: list = field(default_factory=list)
+    timeline: list = field(default_factory=list)
+
+    def __post_init__(self):
+        self.save(0)
+
+    def save(self, day):
+        state = Inventory(self.config, self.versions, self.last_scan, self.openings)
+        if self.timeline and self.timeline[-1][0] == day:
+            self.timeline[-1] = day, state
+        else:
+            self.timeline.append((day, state))
+
+    def at(self, day):
+        if day >= self.timeline[-1][0]:
+            return self
+        index = bisect_right(self.timeline, day, key=itemgetter(0))
+        return self.timeline[index - 1][1]
 
     def freeze(self, start, end):
         # Keep disjoint inclusive intervals. Calendar cost never depends on
@@ -123,15 +174,6 @@ class Deployment:
         i = bisect_right(self.freezes, day, key=itemgetter(0))
         return i > 0 and day <= self.freezes[i - 1][1]
 
-    def deadlines(self, ecosystem=None):
-        return {aid: due for name, (profile, dates) in self.openings.items()
-                if ecosystem is None or ecosystem == name[0]
-                for aid, due in zip(profile.ids, dates)}
-
-    def record(self):
-        packages = [package_row(name, self.versions[name]) for name in sorted(self.versions)]
-        return {**self.config, "packages": packages, "last_scan_day": self.last_scan}
-
     def scan(self, day, versions, catalog):
         next_openings = {}
         for name, version in versions.items():
@@ -149,13 +191,16 @@ class Deployment:
 class Fleet:
     def __init__(self, seed=None):
         self.day = 0
+        self.floor = 0
+        self.retain_history = True
         self.tokens = {}
         self.used = set()
         self.deployments = {}
         self.catalog = {}
         self.advisories = {}
         self.plans = set()
-        self.cached_summary = None
+        self.summaries = {}
+        self.related = set()
         if seed is not None:
             for role in ("feed", "ops", "scanner"):
                 self.tokens[role, None] = seed[role + "_token"]
@@ -195,7 +240,7 @@ class Fleet:
         else:
             result = getattr(self, "post_" + operation)(resource, body)
         self.day = day
-        self.cached_summary = None
+        self.summaries.pop(day, None)
         return result
 
     def post_tokens(self, _, body):
@@ -212,8 +257,15 @@ class Fleet:
         value = version_key(name[0], body["version"])
         conflict(value in package.releases, "already_released")
         package.releases[value] = body["version"]
+        requires = body.get("requires", [])
+        if requires:
+            package.requires[value] = {
+                (name[0], item["package"]): bounds(name[0], item["range"]) for item in requires
+            }
+            self.related.add(name)
+            self.related.update(package.requires[value])
         package.targets = None
-        return 201, {"release": {**body, "ecosystem": name[0]}}
+        return 201, {"release": {**body, "ecosystem": name[0], "requires": requires}}
 
     def post_yanks(self, _, body):
         name = package_id(body)
@@ -245,7 +297,10 @@ class Fleet:
                 text = dep.versions[name]
                 if adv.affects(version_key(name[0], text)):
                     profile = package.matches.get(text) or package.match(text)
+                    dep.openings = dep.openings.copy()
                     dep.openings[name] = profile.transition(dep.openings.get(name), body["day"])
+                    if self.retain_history:
+                        dep.save(body["day"])
         return 201, {"advisory": record}
 
     def post_exploited(self, aid, body):
@@ -258,13 +313,18 @@ class Fleet:
     def post_scans(self, did, body):
         dep = self.deployments[did]
         dep.scan(body["day"], body["versions"], self.catalog)
+        if self.retain_history:
+            dep.save(body["day"])
         return 200, {"deployment": dep.record()}
 
     def post_changes(self, did, body):
         dep = self.deployments[did]
+        dep.config = dep.config.copy()
         for key in ("criticality", "windows"):
             if key in body:
                 dep.config[key] = body[key]
+        if self.retain_history:
+            dep.save(body["day"])
         return 200, {"deployment": dep.record()}
 
     def post_plans(self, _, body):
@@ -274,15 +334,17 @@ class Fleet:
         self.plans.add(day)  # the journal retains the complete original plan
         return 201, {"plan": plan}
 
-    def exposures(self, team, did, limit, cursor, ecosystem):
+    def exposures(self, team, did, limit, cursor, ecosystem, day=None):
+        day = self.day if day is None else day
         if did is not None:
             self.deployment(did, team)
         rows = []
         for key in [did] if did is not None else sorted(self.deployments):
-            dep = self.deployments[key]
+            dep = self.deployments[key].at(day)
             if key < cursor[0] or (team is not None and dep.config["team_id"] != team):
                 continue
             dates = dep.deadlines(ecosystem)
+            paths = None
             for aid in sorted(dates):
                 if (key, aid) <= cursor:
                     continue
@@ -292,25 +354,40 @@ class Fleet:
                     return {"exposures": rows, "has_more": True}
                 deadline = dates[aid]
                 opened = deadline - adv.grace
+                if paths is None:
+                    paths = dep.via(self.catalog)
+                flagged = adv.record["exploited_day"]
                 rows.append({"deployment_id": key, "advisory_id": aid, "package": pkg,
                              "ecosystem": eco, "version": dep.versions[adv.package],
-                             "opened_day": opened,
-                             "fix_by": deadline, "exploited": adv.exploited,
-                             "overdue": self.day > deadline})
+                             "via": paths[adv.package], "opened_day": opened,
+                             "fix_by": deadline, "exploited": flagged is not None and flagged <= day,
+                             "overdue": day > deadline})
         return {"exposures": rows, "has_more": False}
 
-    def summary(self):
-        if self.cached_summary is None:
-            count = overdue = exploited = risk = 0
-            for dep in self.deployments.values():
-                dates = dep.deadlines()
+    def summary(self, day=None):
+        day = self.day if day is None else day
+        if day in self.summaries:
+            return self.summaries[day]
+        weights = {}
+        for aid, advisory in self.advisories.items():
+            flagged = advisory.record["exploited_day"]
+            active = flagged is not None and flagged <= day
+            weights[aid] = active, advisory.record["severity"] * (10 if active else 1)
+        count = overdue = exploited = risk = 0
+        for deployment in self.deployments.values():
+            state = deployment.at(day)
+            score = 0
+            for profile, dates in state.openings.values():
                 count += len(dates)
-                for aid, deadline in dates.items():
-                    adv = self.advisories[aid]
-                    late = self.day > deadline
+                for aid, due in zip(profile.ids, dates):
+                    active, weight = weights[aid]
+                    late = day > due
                     overdue += late
-                    exploited += adv.exploited
-                    risk += dep.config["criticality"] * adv.weight * (5 if late else 1)
-            self.cached_summary = {"day": self.day, "open_exposures": count,
-                                   "overdue": overdue, "exploited_open": exploited, "risk": risk}
-        return self.cached_summary
+                    exploited += active
+                    score += weight * (5 if late else 1)
+            risk += score * state.config["criticality"]
+        if len(self.summaries) >= 256:
+            self.summaries.clear()
+        self.summaries[day] = {"day": day, "open_exposures": count, "overdue": overdue,
+                               "exploited_open": exploited, "risk": risk}
+        return self.summaries[day]

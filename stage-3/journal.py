@@ -18,7 +18,11 @@ LEGACY_WRITERS = {"tokens": "ops", "releases": "feed", "advisories": "feed",
 WRITERS = {operation: (role,) for operation, role in LEGACY_WRITERS.items()}
 WRITERS.update(yanks=("feed",), freezes=("ops", "team"))
 LEGACY = "exposure-v1"
-FORMAT = "exposure-v2"
+PREVIOUS = "exposure-v2"
+FORMAT = "exposure-v3"
+# This ordered boundary survives SQLite recovery and subsequent transfers.
+# Compute the earliest readable day from replay, never from a supplied date.
+MIGRATION = base64.b64encode(b"end of exposure-v2 history")
 
 
 @lru_cache(maxsize=32768)
@@ -31,8 +35,11 @@ def row_bytes(legacy, ecosystem, package, version, deployment_id):
     return encode(row)
 
 
-def response_bytes(result, legacy=False):
+def response_bytes(result, generation=3):
     """Serialize repeated inventory and upgrade rows once across the history."""
+    legacy = generation == 1
+    if generation < 3 and "release" in result:
+        result = {"release": {k: v for k, v in result["release"].items() if k != "requires"}}
     if "deployment" in result or "plan" in result:
         kind, items = ("deployment", "packages") if "deployment" in result else ("plan", "upgrades")
         value = result[kind]
@@ -62,18 +69,23 @@ def unpack(record):
 
 
 def parse_entry(record):
+    if record == MIGRATION:
+        return None
     parts = unpack(record).split(b"\n")
-    legacy = len(parts) == 3
-    if legacy:
+    generation = len(parts) - 2
+    if generation == 1:
         request, status, answer = parts
-    else:
+    elif generation == 2:
         caller, request, status, answer = parts
+    else:
+        marker, caller, request, status, answer = parts
+        require(marker == b"3")
     # Exact re-encoding also rules out repeated object keys, which cannot
     # survive a JSON object round trip.
     operation, resource, key, body = json.loads(request)
     require(request == encode([operation, resource, key, body]))
     require(operation in WRITERS and isinstance(key, str) and 1 <= len(key) <= 200)
-    if legacy:
+    if generation == 1:
         actor = (LEGACY_WRITERS[operation], None)
     else:
         role, team = json.loads(caller)
@@ -82,10 +94,10 @@ def parse_entry(record):
         actor = (role, team)
     if operation not in ("exploited", "scans", "changes"):
         require(resource is None)
-    command = validate(operation, body, legacy)
+    command = validate(operation, body, generation)
     # Only compact commands and answer fingerprints need to cross the process
     # boundary. The original bytes remain in the ordered compressed records.
-    return legacy, actor, operation, resource, key, command, status, hashlib.sha256(answer).digest()
+    return generation, actor, operation, resource, key, command, status, hashlib.sha256(answer).digest()
 
 
 def parse_batch(batch):
@@ -151,7 +163,7 @@ class History:
 
         status, result = self.decide(actor, operation, resource, command)
         answer = response_bytes(result)
-        record = pack(b"\n".join((encode(actor), request, str(status).encode(), answer)))
+        record = pack(b"\n".join((b"3", encode(actor), request, str(status).encode(), answer)))
         self.retries[identity] = record
         self.append(record)
         return status, answer, record
@@ -166,16 +178,31 @@ class History:
         reset(seed)
         require(encode(seed) == seed_data)
         history = cls(seed, first)
-        # Legacy records must form a prefix. The logical caller of each
-        # original route was unique. New records store it explicitly.
-        modern = False
+        # An imported Stage 2 journal may itself start with Stage 1 records.
+        # Direct Stage 1 transfers have no floor and keep the full timeline.
+        if source == PREVIOUS:
+            records = [*records, MIGRATION]
+        boundary = records.index(MIGRATION) if MIGRATION in records else None
+        history.fleet.retain_history = boundary is None
+        minimum = 1
         for index, entry in enumerate(entries(records[1:]), 1):
-            legacy, actor, operation, resource, key, command, status, fingerprint = entry
-            if legacy:
-                require(not modern)
-            else:
-                require(source == FORMAT)
-                modern = True
+            if entry is None:
+                require(source != LEGACY and index == boundary)
+                fleet = history.fleet
+                fleet.floor = fleet.day
+                fleet.retain_history = True
+                for dep in fleet.deployments.values():
+                    dep.save(fleet.floor)
+                history.append(MIGRATION)
+                minimum = 3
+                continue
+            generation, actor, operation, resource, key, command, status, fingerprint = entry
+            require(generation >= minimum)
+            if generation == 2:
+                require(boundary is not None and index < boundary)
+            if generation == 3:
+                require(source == FORMAT and (boundary is None or index > boundary))
+            minimum = generation
             require(actor in history.fleet.tokens)
             identity = (actor, key)
             require(identity not in history.retries)
@@ -184,7 +211,7 @@ class History:
             # type coercions, duplicate fields and alternate status spellings.
             actual, result = history.decide(actor, operation, resource, command)
             require(status == str(actual).encode())
-            require(fingerprint == hashlib.sha256(response_bytes(result, legacy)).digest())
+            require(fingerprint == hashlib.sha256(response_bytes(result, generation)).digest())
             history.retries[identity] = records[index]
             history.append(records[index])
         return history
@@ -193,7 +220,7 @@ class History:
     def imported(cls, document):
         fields(document, "format", "sha256", "records")
         source = document["format"]
-        require(source in (FORMAT, LEGACY) and isinstance(document["records"], list))
+        require(source in (FORMAT, PREVIOUS, LEGACY) and isinstance(document["records"], list))
         require(all(isinstance(item, str) for item in document["records"]))
         records = [item.encode("ascii") for item in document["records"]]
         digest = hashlib.sha256(source.encode())
