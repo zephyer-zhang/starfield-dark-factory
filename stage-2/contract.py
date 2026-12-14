@@ -5,10 +5,10 @@ import re
 from functools import lru_cache
 from urllib.parse import parse_qs
 
+from versions import ECOSYSTEMS, bounds, version_key
+
 ID = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 PACKAGE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
-COMPONENT = r"(?:0|[1-9][0-9]{0,8})"
-VERSION = re.compile(rf"{COMPONENT}\.{COMPONENT}\.{COMPONENT}")
 
 
 class Refusal(Exception):
@@ -62,9 +62,9 @@ def checked(value, pattern):
 
 
 @lru_cache(maxsize=8192)
-def validate_release(name, version):
+def validate_release(eco, name, version):
     checked(name, PACKAGE)
-    checked(version, VERSION)
+    require(version_key(eco, version) is not None)
 
 
 def token(value):
@@ -107,18 +107,21 @@ def reset(body):
         windows(dep["windows"])
 
 
-@lru_cache(maxsize=32768)
-def number(version):
-    major, minor, patch = map(int, version.split("."))
-    return (major * 10**9 + minor) * 10**9 + patch
+def package_id(item):
+    return item.get("ecosystem", "plain"), item["package"]
 
 
-def bounds(interval):
-    lo, hi = interval["introduced"], interval["fixed"]
-    return (0 if lo is None else number(lo), 10**27 if hi is None else number(hi))
+def package_fields(item, legacy, *names):
+    require(isinstance(item, dict))
+    if not legacy and "ecosystem" in item:
+        fields(item, "ecosystem", "package", *names)
+        require(item["ecosystem"] in ECOSYSTEMS)
+        return item["ecosystem"]
+    fields(item, "package", *names)
+    return "plain"
 
 
-def validate(operation, body):
+def validate(operation, body, legacy=False):
     require(isinstance(body, dict))
     integer(body.get("day"))
     if operation == "tokens":
@@ -129,12 +132,12 @@ def validate(operation, body):
             fields(body, "day", "team_id", "token")
             checked(body["team_id"], ID)
         token(body["token"])
-    elif operation == "releases":
-        fields(body, "day", "package", "version")
-        checked(body["package"], PACKAGE)
-        checked(body["version"], VERSION)
+    elif operation in ("releases", "yanks"):
+        eco = package_fields(body, legacy, "day", "version")
+        require(isinstance(body["package"], str) and isinstance(body["version"], str))
+        validate_release(eco, body["package"], body["version"])
     elif operation == "advisories":
-        fields(body, "day", "package", "advisory_id", "ranges", "severity", "likelihood")
+        eco = package_fields(body, legacy, "day", "advisory_id", "ranges", "severity", "likelihood")
         checked(body["advisory_id"], ID)
         checked(body["package"], PACKAGE)
         integer(body["severity"], 0, 100)
@@ -145,10 +148,9 @@ def validate(operation, body):
             fields(interval, "introduced", "fixed")
             for endpoint in interval.values():
                 if endpoint is not None:
-                    checked(endpoint, VERSION)
-            lo, hi = bounds(interval)
-            # [null, 0.0.0) is a valid empty range.
-            require(interval["introduced"] is None or lo < hi)
+                    require(isinstance(endpoint, str) and version_key(eco, endpoint) is not None)
+            lo, hi = bounds(eco, interval)
+            require(lo < hi)
     elif operation == "exploited":
         fields(body, "day")
     elif operation == "scans":
@@ -156,11 +158,17 @@ def validate(operation, body):
         require(isinstance(body["packages"], list))
         seen = set()
         for item in body["packages"]:
-            require(isinstance(item, dict) and len(item) == 2)
-            name, version = item.get("package"), item.get("version")
-            require(isinstance(name, str) and isinstance(version, str) and name not in seen)
-            validate_release(name, version)
-            seen.add(name)
+            eco = package_fields(item, legacy, "version")
+            name, version = item["package"], item["version"]
+            require(isinstance(name, str) and isinstance(version, str))
+            validate_release(eco, name, version)
+            require((eco, name) not in seen)
+            seen.add((eco, name))
+    elif operation == "freezes":
+        fields(body, "deployment_id", "day", "from", "until")
+        checked(body["deployment_id"], ID)
+        integer(body["from"], body["day"])
+        integer(body["until"], body["from"])
     elif operation == "changes":
         require(2 <= len(body) and body.keys() <= {"criticality", "windows", "day"})
         if "criticality" in body:
@@ -188,4 +196,6 @@ def exposure_query(query):
         require(len(cursor) == 2)
         for value in cursor:
             checked(value, ID)
-    return dep, int(digits), cursor
+    eco = params.get("ecosystem", [None])[0]
+    require(eco is None or eco in ECOSYSTEMS)
+    return dep, int(digits), cursor, eco
