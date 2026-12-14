@@ -3,6 +3,7 @@
 import base64
 import binascii
 from concurrent.futures import ProcessPoolExecutor
+from functools import lru_cache
 import hashlib
 import json
 import multiprocessing
@@ -20,17 +21,31 @@ LEGACY = "exposure-v1"
 FORMAT = "exposure-v2"
 
 
-def legacy_result(result):
-    """Render a historical plain result in the exact pre-migration wire shape."""
+@lru_cache(maxsize=32768)
+def row_bytes(legacy, ecosystem, package, version, deployment_id):
+    row = {"package": package, "version": version}
+    if not legacy:
+        row["ecosystem"] = ecosystem
+    if deployment_id is not None:
+        row["deployment_id"] = deployment_id
+    return encode(row)
+
+
+def response_bytes(result, legacy=False):
+    """Serialize repeated inventory and upgrade rows once across the history."""
     if "deployment" in result or "plan" in result:
         kind, items = ("deployment", "packages") if "deployment" in result else ("plan", "upgrades")
         value = result[kind]
-        rows = [{k: v for k, v in row.items() if k != "ecosystem"} for row in value[items]]
-        return {kind: {**value, items: rows}}
-    for kind in ("release", "advisory"):
-        if kind in result:
-            return {kind: {k: v for k, v in result[kind].items() if k != "ecosystem"}}
-    return result
+        shell = encode({kind: {**value, items: []}})
+        # The only other array here, deployment windows, is non-empty.
+        rows = [row_bytes(legacy, row["ecosystem"], row["package"], row["version"],
+                          row.get("deployment_id")) for row in value[items]]
+        return shell.replace(b"[]", b"[" + b",".join(rows) + b"]", 1)
+    if legacy:
+        for kind in ("release", "advisory"):
+            if kind in result:
+                return encode({kind: {k: v for k, v in result[kind].items() if k != "ecosystem"}})
+    return encode(result)
 
 
 def pack(data):
@@ -135,7 +150,7 @@ class History:
             return int(status), answer, None
 
         status, result = self.decide(actor, operation, resource, command)
-        answer = encode(result)
+        answer = response_bytes(result)
         record = pack(b"\n".join((encode(actor), request, str(status).encode(), answer)))
         self.retries[identity] = record
         self.append(record)
@@ -168,9 +183,8 @@ class History:
             # Replay even plan decisions. Comparing the exact wire bytes rejects
             # type coercions, duplicate fields and alternate status spellings.
             actual, result = history.decide(actor, operation, resource, command)
-            if legacy:
-                result = legacy_result(result)
-            require(status == str(actual).encode() and fingerprint == hashlib.sha256(encode(result)).digest())
+            require(status == str(actual).encode())
+            require(fingerprint == hashlib.sha256(response_bytes(result, legacy)).digest())
             history.retries[identity] = records[index]
             history.append(records[index])
         return history

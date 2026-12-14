@@ -1,6 +1,7 @@
 """Compare all closing upgrades by net risk avoided until the next window."""
 
 from bisect import bisect_left
+from functools import lru_cache
 from heapq import heapify, heappop, heappush
 
 from versions import version_key
@@ -57,19 +58,28 @@ class Targets:
         for i, mask in reversed(latest.values()):
             if not any(mask & newer == newer for newer in self.installable.values()):
                 self.installable[i] = mask
+        # If the newest installable release is clean, every earlier target
+        # is dominated. All eligible deployments can use the same slot.
+        self.clean = None
+        self.weights = {}
+        if self.shared and len(self.installable) == 1:
+            index, mask = next(iter(self.installable.items()))
+            if not mask:
+                self.clean = index
 
     def choose(self, running, group, day, days):
         # Earlier opening dates only affect the ranking via the number of
         # overdue days in this window. Share scores across equivalent histories.
+        profile, deadlines = group
         last = day + days - 1
         late = tuple([0 if due >= last else days if due < day else last - due
-                      for due in group.deadlines])
+                      for due in deadlines])
         key = (running, days, late)
         if key not in self.decisions:
             if len(self.decisions) >= 1024:
                 self.decisions.clear()
             active = [(aid, self.notices[aid].weight, extra)
-                      for aid, extra in zip(group.profile.ids, late)]
+                      for aid, extra in zip(profile.ids, late)]
             self.decisions[key] = self.options(running, active, days)
         return self.decisions[key]
 
@@ -110,9 +120,11 @@ class Targets:
         return (max(choices),)
 
 
-def candidates(fleet, day):
+def candidates(fleet, day, clean):
     """Yield a deployment/package and its closing targets, with net gains."""
     decisions = {}
+    by_release = {}
+    by_name = {}
     for did, dep in fleet.deployments.items():
         windows = dep.config["windows"]
         if day % 7 not in windows or not dep.openings or dep.frozen(day):
@@ -122,19 +134,52 @@ def candidates(fleet, day):
         days = next((d for d in range(1, 7)
                      if (day + d) % 7 in windows and not dep.frozen(day + d)), 7)
         for name, group in dep.openings.items():
-            package = fleet.catalog[name]
-            if package.targets is None:
-                package.targets = Targets(package)
-            targets = package.targets
-            current = targets.start[version_key(name[0], dep.versions[name])]
-            key = (name, current, group.deadlines, days)
-            if key not in decisions:
-                decisions[key] = targets.choose(current, group, day, days)
-            options = decisions[key]
+            targets = by_name.get(name)
+            if targets is None:
+                package = fleet.catalog[name]
+                if package.targets is None:
+                    package.targets = Targets(package)
+                targets = by_name[name] = package.targets
+            criticality = dep.config["criticality"]
+            if targets.clean == len(targets.versions) - 1:
+                # The running version is affected, so it must be older.
+                clean.setdefault(name, []).append((did, group, days, criticality))
+                continue
+            release = (name, dep.versions[name])
+            current = by_release.get(release)
+            if current is None:
+                current = by_release[release] = targets.start[version_key(name[0], release[1])]
+            key = (targets, current, group[1], days)
+            options = decisions.get(key)
+            if options is None:
+                options = decisions[key] = targets.choose(current, group, day, days)
             if options:
-                yield did, name, dep.config["criticality"], options
+                yield did, name, criticality, options
 
 
+def rank_clean(fleet, clean, day, slots, competitors):
+    """Use a lower bound only when the exact scores cannot affect selection."""
+    for name, members in clean.items():
+        targets = fleet.catalog[name].targets
+        index = targets.clean
+        slot = name, index, targets.versions[index]
+        scored = []
+        for did, (profile, _), days, criticality in members:
+            if profile not in targets.weights:
+                targets.weights[profile] = sum(targets.notices[a].weight for a in profile.ids)
+            scored.append((targets.weights[profile] * days * criticality, len(profile.ids), did))
+        # Even if every other clean group wins, this group is guaranteed
+        # a slot when it strictly beats all other possible competitors.
+        if len(clean) > slots or sum(m[0] for m in scored) <= competitors:
+            scored = []
+            for did, (profile, deadlines), days, criticality in members:
+                gain = sum(targets.notices[a].weight * (days + 4 * min(days, max(0, day + days - 1 - due)))
+                           for a, due in zip(profile.ids, deadlines))
+                scored.append((gain * criticality, len(profile.ids), did))
+        yield slot, scored
+
+
+@lru_cache(maxsize=32768)
 def record(did, name, version):
     return {"deployment_id": did, "ecosystem": name[0], "package": name[1], "version": version}
 
@@ -151,24 +196,40 @@ def upgrades(fleet, day, slots):
     if not slots:
         return []
     independent = []
+    clean = {}
     shared = {}
     fallback = []
-    for did, name, criticality, options in candidates(fleet, day):
+    overlapping = False
+    for did, name, criticality, options in candidates(fleet, day, clean):
         if name[0] == "plain":
             gain, closed, _, version = options[0]
             independent.append((-gain * criticality, -closed, did, name, version))
             continue
-        best = options[0] if len(options) == 1 else max(options)
+        if len(options) == 1:
+            gain, closed, index, version = options[0]
+            if gain >= 0:
+                slot = (name, index, version)
+                shared.setdefault(slot, []).append((gain * criticality, closed, did))
+            else:
+                fallback.append((-gain * criticality, -closed, did, name, version))
+            continue
+        best = max(options)
         if best[0] < 0:
             gain, closed, _, version = best
             fallback.append((-gain * criticality, -closed, did, name, version))
             continue
+        overlapping = True
         for gain, closed, index, version in options:
             if gain >= 0:
                 slot = (name, index, version)
                 shared.setdefault(slot, []).append((gain * criticality, closed, did))
 
     independent.sort()
+    if clean:
+        highest = max((sum(m[0] for m in group) for group in shared.values()), default=-1)
+        if independent:
+            highest = max(highest, -independent[0][0])
+        shared.update(rank_clean(fleet, clean, day, slots, highest))
     if not shared and not fallback:
         return [record(did, name, v) for _, _, did, name, v in independent[:slots]]
 
@@ -190,16 +251,18 @@ def upgrades(fleet, day, slots):
         else:
             _, slot = heappop(queue)
             name, _, version = slot
-            members = [m for m in shared[slot] if (m[2], name) not in assigned]
-            if not members:
-                continue
-            if len(members) != len(shared[slot]):
-                shared[slot] = members
-                heappush(queue, (priority(slot, members), slot))
-                continue
+            members = shared[slot]
+            if overlapping:
+                members = [m for m in members if (m[2], name) not in assigned]
+                if not members:
+                    continue
+                if len(members) != len(shared[slot]):
+                    shared[slot] = members
+                    heappush(queue, (priority(slot, members), slot))
+                    continue
+                assigned.update((m[2], name) for m in members)
             selected.add((name, version))
             for _, _, did in sorted(members, key=lambda m: m[2]):
-                assigned.add((did, name))
                 output.append(record(did, name, version))
         used += 1
 

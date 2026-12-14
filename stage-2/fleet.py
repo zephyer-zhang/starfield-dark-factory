@@ -3,7 +3,7 @@
 from dataclasses import dataclass, field
 from bisect import bisect_right
 from operator import itemgetter
-from typing import NamedTuple
+from functools import lru_cache
 
 from contract import Refusal, found, package_id
 from versions import bounds, version_key
@@ -47,11 +47,13 @@ class Profile:
     fresh: tuple = ()
 
     def transition(self, previous, day):
+        if previous and previous[0] is self:
+            return previous
         if self.day != day:
             self.fresh = tuple(day + grace for grace in self.grace)
             self.day = day
         if not previous:
-            return self.fresh
+            return self, self.fresh
 
         # Project retained deadlines from the old profile. New exposures
         # select their deadlines from today's fresh dates instead.
@@ -64,12 +66,12 @@ class Profile:
             indices = [positions.get(aid, len(dates) + i) for i, aid in enumerate(self.ids)]
             select = self.projections[prior] = itemgetter(*indices)
         result = select(dates + self.fresh)
-        return (result,) if len(self.ids) == 1 else result
+        return self, (result,) if len(self.ids) == 1 else result
 
 
-class ExposureGroup(NamedTuple):
-    profile: Profile
-    deadlines: tuple
+@lru_cache(maxsize=16384)
+def package_row(name, version):
+    return {"ecosystem": name[0], "package": name[1], "version": version}
 
 
 @dataclass
@@ -82,18 +84,16 @@ class Package:
     profiles: dict = field(default_factory=dict)
     targets: Targets | None = None
 
-    def scan(self, previous, value, day):
-        if value not in self.matches:
-            ids = tuple(aid for aid, adv in self.notices.items() if adv.affects(value))
-            if ids not in self.profiles:
-                self.profiles[ids] = Profile(ids, tuple(self.notices[aid].grace for aid in ids))
-            self.matches[value] = self.profiles[ids]
-        profile = self.matches[value]
-        if not profile.ids:
-            return None
-        if previous and previous.profile is profile:
-            return previous
-        return ExposureGroup(profile, profile.transition(previous, day))
+    def match(self, text):
+        value = version_key(self.ecosystem, text)
+        conflict(value not in self.releases, "unknown_release")
+        ids = tuple(aid for aid, adv in self.notices.items() if adv.affects(value))
+        if ids not in self.profiles:
+            self.profiles[ids] = Profile(ids, tuple(self.notices[aid].grace for aid in ids))
+        if len(self.matches) >= 4096:
+            self.matches.clear()
+        self.matches[text] = self.profiles[ids]
+        return self.matches[text]
 
 
 @dataclass
@@ -123,24 +123,24 @@ class Deployment:
         i = bisect_right(self.freezes, day, key=itemgetter(0))
         return i > 0 and day <= self.freezes[i - 1][1]
 
-    def deadlines(self):
-        return {aid: due for profile, dates in self.openings.values()
+    def deadlines(self, ecosystem=None):
+        return {aid: due for name, (profile, dates) in self.openings.items()
+                if ecosystem is None or ecosystem == name[0]
                 for aid, due in zip(profile.ids, dates)}
 
     def record(self):
-        packages = [{"ecosystem": e, "package": p, "version": v}
-                    for (e, p), v in sorted(self.versions.items())]
+        packages = [package_row(name, self.versions[name]) for name in sorted(self.versions)]
         return {**self.config, "packages": packages, "last_scan_day": self.last_scan}
 
     def scan(self, day, versions, catalog):
         next_openings = {}
         for name, version in versions.items():
             package = catalog.get(name)
-            value = version_key(name[0], version)
-            conflict(package is None or value not in package.releases, "unknown_release")
-            group = package.scan(self.openings.get(name), value, day)
-            if group is not None:
-                next_openings[name] = group
+            if package is None:
+                raise Refusal(409, "unknown_release")
+            profile = package.matches.get(version) or package.match(version)
+            if profile.ids:
+                next_openings[name] = profile.transition(self.openings.get(name), day)
         self.openings = next_openings
         self.versions = versions
         self.last_scan = day
@@ -242,9 +242,10 @@ class Fleet:
         package.profiles.clear()
         for dep in self.deployments.values():
             if name in dep.versions:
-                value = version_key(name[0], dep.versions[name])
-                if adv.affects(value):
-                    dep.openings[name] = package.scan(dep.openings.get(name), value, body["day"])
+                text = dep.versions[name]
+                if adv.affects(version_key(name[0], text)):
+                    profile = package.matches.get(text) or package.match(text)
+                    dep.openings[name] = profile.transition(dep.openings.get(name), body["day"])
         return 201, {"advisory": record}
 
     def post_exploited(self, aid, body):
@@ -281,14 +282,12 @@ class Fleet:
             dep = self.deployments[key]
             if key < cursor[0] or (team is not None and dep.config["team_id"] != team):
                 continue
-            dates = dep.deadlines()
+            dates = dep.deadlines(ecosystem)
             for aid in sorted(dates):
                 if (key, aid) <= cursor:
                     continue
                 adv = self.advisories[aid]
                 eco, pkg = adv.package
-                if ecosystem is not None and eco != ecosystem:
-                    continue
                 if len(rows) == limit:
                     return {"exposures": rows, "has_more": True}
                 deadline = dates[aid]
