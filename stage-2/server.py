@@ -6,7 +6,7 @@ import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote
 
-from contract import Refusal, decode, encode, exposure_query, require, validate
+from contract import Refusal, decode, encode, exposure_query, require
 from journal import Store, WRITERS
 
 
@@ -67,7 +67,6 @@ class Service:
 
             if method == "POST":
                 body = decode(raw)
-                validate(operation, body)
                 keys = headers.get_all("Idempotency-Key", [])
                 require(len(keys) == 1 and 1 <= len(keys[0]) <= 200)
                 return self.store.write((role, team), operation, resource, keys[0], body)

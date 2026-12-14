@@ -65,6 +65,7 @@ def checked(value, pattern):
 def validate_release(eco, name, version):
     checked(name, PACKAGE)
     require(version_key(eco, version) is not None)
+    return (eco, name), version
 
 
 def token(value):
@@ -122,6 +123,7 @@ def package_fields(item, legacy, *names):
 
 
 def validate(operation, body, legacy=False):
+    """Return the validated command, leaving the original wire body intact."""
     require(isinstance(body, dict))
     integer(body.get("day"))
     if operation == "tokens":
@@ -156,14 +158,21 @@ def validate(operation, body, legacy=False):
     elif operation == "scans":
         fields(body, "day", "packages")
         require(isinstance(body["packages"], list))
-        seen = set()
+        versions = {}
         for item in body["packages"]:
-            eco = package_fields(item, legacy, "version")
-            name, version = item["package"], item["version"]
+            require(isinstance(item, dict))
+            if "ecosystem" in item:
+                eco = item["ecosystem"]
+                require(not legacy and len(item) == 3 and eco in ECOSYSTEMS)
+            else:
+                eco = "plain"
+                require(len(item) == 2)
+            name, version = item.get("package"), item.get("version")
             require(isinstance(name, str) and isinstance(version, str))
-            validate_release(eco, name, version)
-            require((eco, name) not in seen)
-            seen.add((eco, name))
+            identity, text = validate_release(eco, name, version)
+            require(identity not in versions)
+            versions[identity] = text
+        return {"day": body["day"], "versions": versions}
     elif operation == "freezes":
         fields(body, "deployment_id", "day", "from", "until")
         checked(body["deployment_id"], ID)
@@ -180,6 +189,7 @@ def validate(operation, body, legacy=False):
         integer(body["slots"], 0, 1000)
     else:
         require(False)
+    return body
 
 
 def exposure_query(query):

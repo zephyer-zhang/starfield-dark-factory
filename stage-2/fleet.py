@@ -154,7 +154,7 @@ class Fleet:
         self.deployments = {}
         self.catalog = {}
         self.advisories = {}
-        self.plans = {}
+        self.plans = set()
         self.cached_summary = None
         if seed is not None:
             for role in ("feed", "ops", "scanner"):
@@ -255,9 +255,8 @@ class Fleet:
         return 200, {"advisory": adv.record}
 
     def post_scans(self, did, body):
-        versions = {package_id(row): row["version"] for row in body["packages"]}
         dep = self.deployments[did]
-        dep.scan(body["day"], versions, self.catalog)
+        dep.scan(body["day"], body["versions"], self.catalog)
         return 200, {"deployment": dep.record()}
 
     def post_changes(self, did, body):
@@ -271,7 +270,7 @@ class Fleet:
         day = body["day"]
         conflict(day in self.plans, "already_planned")
         plan = {**body, "upgrades": upgrades(self, day, body["slots"])}
-        self.plans[day] = plan
+        self.plans.add(day)  # the journal retains the complete original plan
         return 201, {"plan": plan}
 
     def exposures(self, team, did, limit, cursor, ecosystem):

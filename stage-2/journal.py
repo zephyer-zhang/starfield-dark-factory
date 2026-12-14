@@ -67,8 +67,10 @@ def parse_entry(record):
         actor = (role, team)
     if operation not in ("exploited", "scans", "changes"):
         require(resource is None)
-    validate(operation, body, legacy)
-    return legacy, actor, operation, resource, key, body, request, status, answer
+    command = validate(operation, body, legacy)
+    # Only compact commands and answer fingerprints need to cross the process
+    # boundary. The original bytes remain in the ordered compressed records.
+    return legacy, actor, operation, resource, key, command, status, hashlib.sha256(answer).digest()
 
 
 def parse_batch(batch):
@@ -123,18 +125,19 @@ class History:
             return error.response()
 
     def run(self, actor, operation, resource, key, body):
+        command = validate(operation, body)
         request = encode([operation, resource, key, body])
         identity = (actor, key)
         if identity in self.retries:
-            original, status, answer = self.retries[identity]
+            original, status, answer = unpack(self.retries[identity]).split(b"\n")[-3:]
             if original != request:
                 raise Refusal(409, "idempotency_key_reuse")
-            return status, answer, None
+            return int(status), answer, None
 
-        status, result = self.decide(actor, operation, resource, body)
+        status, result = self.decide(actor, operation, resource, command)
         answer = encode(result)
-        self.retries[identity] = (request, status, answer)
         record = pack(b"\n".join((encode(actor), request, str(status).encode(), answer)))
+        self.retries[identity] = record
         self.append(record)
         return status, answer, record
 
@@ -152,7 +155,7 @@ class History:
         # original route was unique. New records store it explicitly.
         modern = False
         for index, entry in enumerate(entries(records[1:]), 1):
-            legacy, actor, operation, resource, key, body, request, status, answer = entry
+            legacy, actor, operation, resource, key, command, status, fingerprint = entry
             if legacy:
                 require(not modern)
             else:
@@ -164,11 +167,11 @@ class History:
             history.fleet.check_path(operation, resource)
             # Replay even plan decisions. Comparing the exact wire bytes rejects
             # type coercions, duplicate fields and alternate status spellings.
-            actual, result = history.decide(actor, operation, resource, body)
+            actual, result = history.decide(actor, operation, resource, command)
             if legacy:
                 result = legacy_result(result)
-            require(status == str(actual).encode() and answer == encode(result))
-            history.retries[identity] = (request, actual, answer)
+            require(status == str(actual).encode() and fingerprint == hashlib.sha256(encode(result)).digest())
+            history.retries[identity] = records[index]
             history.append(records[index])
         return history
 
