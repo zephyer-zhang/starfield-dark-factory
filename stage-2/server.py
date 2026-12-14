@@ -4,10 +4,13 @@ import os
 import threading
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import unquote
 
 from contract import Refusal, decode, encode, exposure_query, require
 from journal import Store, WRITERS
+
+DASHBOARD = Path(__file__).with_name("dashboard.html").read_bytes()
 
 
 def route(method, path):
@@ -40,6 +43,9 @@ class Service:
         path = unquote(path)
         if method == "GET" and path == "/health":
             return 200, b'{"status":"ok"}'
+        if method == "GET" and path == "/dashboard":
+            require(raw == b"")
+            return 200, DASHBOARD
         if method == "POST" and path in ("/_test/reset", "/_test/import"):
             require(raw is not None)
             # A candidate is independent of the live fleet. Only the final
@@ -134,8 +140,10 @@ class Handler(BaseHTTPRequestHandler):
             answer = encode({"error": {"code": "internal_error", "message": "internal error"}})
         try:
             self.send_response(status)
+            self.send_header("Cache-Control", "no-store")
             if status != 204:
-                self.send_header("Content-Type", "application/json")
+                media_type = "text/html; charset=utf-8" if answer is DASHBOARD else "application/json"
+                self.send_header("Content-Type", media_type)
                 self.send_header("Content-Length", str(len(answer)))
             self.end_headers()
             if answer:

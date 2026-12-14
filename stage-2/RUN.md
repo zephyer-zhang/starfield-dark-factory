@@ -1,49 +1,67 @@
-# Exposure
+# Exposure · Stage 2
 
-From the directory containing this Dockerfile, run
+Build and start from this directory.
 
 ```sh
-docker build -t exposure-stage-1 . && docker run -d --name exposure-stage-1 -e PORT=8080 -p 127.0.0.1:8080:8080 exposure-stage-1
+docker build -t exposure-stage-2 . && docker run -d --name exposure-stage-2 -e PORT=8080 -p 127.0.0.1:8080:8080 exposure-stage-2
 ```
 
-Check readiness with `curl http://127.0.0.1:8080/health`. The server binds to
-all container interfaces at `PORT`. Python 3.12 and its standard library provide
-the HTTP server and SQLite. No runtime download, outbound networking, external
-database or separately configured worker is required.
+Check readiness with `curl http://127.0.0.1:8080/health`. The service listens on all
+container interfaces at `PORT`. Python 3.12, SQLite and all dashboard assets are in
+the image. Building with `--network none --pull=false` works with a local
+`python:3.12-slim` base. No outbound connections are needed at runtime.
 
-The service starts empty. Seed it with `POST /_test/reset` or restore a previous
-`GET /_test/export` document using `POST /_test/import`. Keep these test endpoints
-private. They require no authentication and exports contain token history.
+## Fleet access
 
-## Persistence
+Start with `POST /_test/reset` or send a Stage 1 or Stage 2 export document to
+`POST /_test/import`. The test endpoints are unauthenticated and exports include
+tokens, so keep them private. To migrate a running Stage 1 instance on local
+port 8081, pause its writers, then run
 
-The serving process serializes requests through the commit of an append-only
+```sh
+curl -fsS http://127.0.0.1:8081/_test/export | curl -fsS -H "Content-Type: application/json" --data-binary @- http://127.0.0.1:8080/_test/import
+```
+
+Open [the dashboard](http://127.0.0.1:8080/dashboard) with the ops token from
+the reset. The five metrics cover the entire fleet. The table shows the first
+50 open exposures matching the ecosystem filter. Refresh reloads both views.
+The page holds the token only in memory. Editing it hides the previous fleet.
+
+## Persistence and migration
+
+Restart the same container with `docker restart exposure-stage-2`. For persistence
+across container replacement, add `-v exposure-data:/data -e EXPOSURE_DB=/data/exposure.sqlite3`
+to the run options. Use one serving process per database.
+
+The server serializes ordinary operations through the commit of an append-only
 SQLite journal in `/app/exposure.sqlite3`. WAL and full synchronization protect
-acknowledged writes across a hard stop. Restart the same container with
-`docker restart exposure-stage-1`. To keep data across container replacement,
-add `-v exposure-data:/data -e EXPOSURE_DB=/data/exposure.sqlite3` to the run
-options and use one service process per database.
+acknowledged writes across a hard stop. The reset seed and compressed command
+records reconstruct inventory, exposure openings, yanks, freezes, token history,
+plans and retry outcomes. New records identify the role and team independently
+of the token. Stage 1 records retain their original request and response bytes,
+including refusals, and inherit the unique caller of the original route.
+New reads treat their packages as plain.
 
-The journal starts with the reset data. Each completed key adds a compressed
-record of the operation, resource ID, key, canonical body, status and original
-JSON response. Each writing route corresponds to exactly one logical caller.
-Replaying the ordered records reconstructs inventory, exposure openings,
-retired tokens, plans and retry results. Export includes a format version and
-SHA-256 checksum over the ordered records. Import verifies canonical reset and
-request bytes, replays every command in order (including plan decisions), and
-matches each original status and JSON response byte for byte. Large histories
-use one temporary process for decoding and validation while the server
-replays earlier batches. Only a complete candidate replaces the journal, in
-a single transaction. This checks consistency without authenticating the sender.
+Export includes a format version and SHA-256 checksum over the ordered records.
+Import validates the seed and canonical requests, replays decisions in order
+and verifies the original statuses and response byte digests. A temporary
+second process decodes batches of large histories. Only a complete candidate
+replaces the journal, in one transaction. These checks verify consistency
+without authenticating the sender.
 
 ## Plan selection
 
-For each eligible deployment and package, evaluate every newer released
-version that closes at least one exposure. Estimate loss through the day
-before the deployment's next window, holding current conditions constant.
-Count newly introduced exposures against the gain and preserve the deadlines
-of retained exposures. Rank the best option per pair by criticality-adjusted
-net loss avoided and use all available closing options up to the slot limit,
-even when the remaining gain is nonpositive. This is a forecast over the next
-maintenance interval. Future releases, exploitation and slot availability are
-unknown. Only scans change what runs.
+Version keys follow each ecosystem's order while wire records retain the
+submitted text. For eligible deployments, score newer installable versions by
+net risk avoided until the next available window, looking ahead at most seven
+days. Retained exposures keep their deadlines. New exposures count against the
+gain. A later target affected by a subset of an earlier target's advisories can
+replace it for every deployment.
+
+A plain upgrade costs one slot. Each other target combines eligible deployments
+in one slot. The planner ranks marginal gains, removing already assigned pairs
+before choosing overlapping groups. For a shared release that resolves every
+advisory, a lower bound can guarantee selection without calculating each
+overdue surcharge. Remaining capacity goes to closing upgrades even when the
+gain is zero or negative. This greedy forecast cannot anticipate future scans,
+releases or exploitation. Only scans change what runs.

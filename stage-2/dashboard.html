@@ -1,0 +1,342 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>Exposure · Fleet overview</title>
+<link rel="icon" href="data:,">
+<style>
+:root{--ink:#132d38;--muted:#58707b;--line:#d7e2e4;--teal:#006d62;--mono:ui-monospace,"Cascadia Mono",Consolas,monospace}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:#f4f7f8;color:var(--ink);font:15px/1.45 "Segoe UI",system-ui,sans-serif}
+body.locked{background:linear-gradient(#c3d9da40 1px,transparent 1px),linear-gradient(90deg,#c3d9da40 1px,transparent 1px),#f4f8f8;background-size:44px 44px}
+main,.nav{width:min(1260px,92%);margin:auto}
+header{background:white;border-bottom:1px solid var(--line)}
+.nav,.brand,.bar,.actions,.field,button,.status,.legend{display:flex;align-items:center}
+.nav,.bar{justify-content:space-between;gap:16px}
+.nav{min-height:72px}
+.brand{gap:11px;font-size:22px;font-weight:730;letter-spacing:-.95px}
+.brand span{border-left:1px solid var(--line);padding-left:16px;margin-left:6px;color:var(--muted);font-size:14px;font-weight:500;letter-spacing:0}
+svg{display:block;flex-shrink:0}
+.actions,button,.status{gap:9px}
+button,select,input{font:inherit;color:inherit;border:1px solid #bbcdd1;background:white;border-radius:8px;min-height:40px}
+button,select{cursor:pointer;font-weight:600;font-size:14px;padding:0 15px;justify-content:center}
+button:hover,select:hover{background:#eff6f6;border-color:#76a6a1}
+button:active{transform:translateY(1px)}
+:focus-visible{outline:3px solid #41c8b2;outline-offset:3px}
+button.primary{background:var(--teal);color:white;border-color:var(--teal)}
+button.primary:hover{background:#005950}
+button svg,.field svg,.status svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-linecap:round;stroke-linejoin:round;stroke-width:1.8}
+.status,.eyebrow,th,.count{font:600 12px/1.4 var(--mono);letter-spacing:1.3px;text-transform:uppercase}
+.status,.count{color:var(--muted)}
+h1,h2,p{margin:0}
+h1{font-size:clamp(30px,3vw,40px);letter-spacing:-1.65px;line-height:1.15}
+h2{font-size:21px;letter-spacing:-.7px}
+#entry{display:grid;grid-template-columns:1.1fr 1fr;background:white;border:1px solid var(--line);border-radius:20px;max-width:950px;min-height:460px;overflow:hidden;box-shadow:0 22px 60px -28px #183b4f40;margin:clamp(44px,calc((100vh - 558px)/2),220px) auto}
+.welcome{padding:clamp(30px,5vw,64px);align-self:center}
+.eyebrow{color:var(--teal);margin-bottom:14px}
+.welcome p{max-width:37ch;color:var(--muted);margin:14px 0 32px;line-height:1.6}
+.field{position:relative}
+.field>svg{position:absolute;left:14px;color:var(--muted);pointer-events:none}
+.field button{position:absolute;right:3px;min-height:34px;width:38px;border:none;background:transparent;color:var(--muted)}
+input{width:100%;font-family:var(--mono);font-size:14px;padding:0 44px;min-width:0}
+input.mask{-webkit-text-security:disc}
+input::placeholder{font-family:"Segoe UI",system-ui,sans-serif;-webkit-text-security:none}
+label{font-weight:600;font-size:14px}
+.locked form label{display:block;margin-bottom:8px}
+.locked input,.locked .primary{height:48px}
+.locked .primary{width:100%;margin-top:16px;font-size:15px}
+#failure{font-size:14px;color:#ab283e;background:#fff1f2;border:1px solid #ffd7df;padding:10px 13px;border-radius:7px;margin-top:14px}
+.art,#totals{background:radial-gradient(ellipse at 65% 45%,#14555b,#103946 55%,#0c2a36);position:relative;isolation:isolate;overflow:hidden}
+.art svg{width:118%;position:absolute;left:50%;top:50%;transform:translate(-50%,-50%)}
+#navLogin form{display:flex;align-items:center;gap:10px}
+#navLogin input{max-width:230px}
+#overview{margin:34px auto 28px}
+#overview h1{font-size:32px;letter-spacing:-1px}
+#totals{display:grid;grid-template-columns:.8fr 1.05fr 1fr 1fr 1.3fr;border-radius:14px;color:#fff;padding:26px 0;margin-top:22px}
+#totals>svg{position:absolute;width:320px;right:-124px;top:50%;transform:translateY(-50%);opacity:.46;z-index:-1}
+.metric{padding:0 clamp(14px,2.4vw,34px);min-width:0;overflow-wrap:anywhere}
+.metric+.metric{border-left:1px solid #ffffff30}
+.metric span{color:#cfdfdf;font-size:14px;font-weight:500}
+.metric strong{display:block;margin-top:6px;line-height:1.18;font-size:clamp(25px,2.6vw,37px);font-variant-numeric:tabular-nums;letter-spacing:-1px;font-weight:600}
+.metric:last-child strong{color:#91f2d9}
+#ledger{background:white;border-radius:14px;box-shadow:0 3px 12px #25465b06;border:1px solid var(--line);overflow:hidden;margin-bottom:48px}
+#ledger .bar{padding:21px 25px}
+.count{margin-top:4px;font-size:11px;letter-spacing:.8px}
+select{min-width:156px;padding-right:10px}
+table{width:100%;border-collapse:collapse;table-layout:fixed;text-align:left}
+th,td{padding:14px 12px;border-top:1px solid #e2eaeb;overflow-wrap:anywhere}
+th:first-child,td:first-child{padding-left:25px}
+th{background:#f4f8f9;color:#526a75;font-size:11px;letter-spacing:1.1px}
+th:nth-child(1){width:20%}th:nth-child(2){width:19%}th:nth-child(3){width:22%}th:nth-child(4){width:16%}th:nth-child(5){width:10%}th:last-child{width:13%}
+td{font:14px/1.45 var(--mono)}
+td:first-child{font-weight:600}
+tr:hover td{background:#f7fbfa}
+.eco{font:600 12px/1.7 var(--mono);padding:3px 7px;border-radius:5px}
+.heron{color:#6940a3;background:#f1ecfb}.wren{color:#156399;background:#e7f3ff}
+.crane{color:#966013;background:#fff2d6}.plain{color:#4e616f;background:#edf2f5}
+.badge{display:inline-flex;align-items:center;gap:7px;font:600 13px/1.4 "Segoe UI",system-ui,sans-serif;border-radius:16px;padding:4px 10px}
+.badge:before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor}
+.open{background:#e7f6f1;color:#006653}.overdue{background:#fff3db;color:#945305}.exploited{background:#ffebec;color:#ae293d}
+#empty{text-align:center;padding:58px 18px}
+#empty svg{margin:0 auto 14px}
+#empty p{margin-top:6px;color:var(--muted)}
+#progress{color:var(--teal);font-size:14px}
+@media(max-width:920px){
+  #navLogin label,.brand span{display:none}
+  th,td{padding:12px 7px;font-size:12px}
+  th:first-child,td:first-child{padding-left:14px}
+  th:last-child{width:15%}th:nth-child(3){width:20%}
+  th{font-size:10px}.badge{padding:4px 7px;font-size:12px}
+}
+@media(max-width:740px){
+  main,.nav{width:92%}
+  #entry{display:flex;flex-direction:column-reverse;min-height:0;max-width:480px;margin:32px auto}
+  .art{height:138px}.art svg{width:92%;top:52%}
+  .welcome{padding:28px 24px 32px;width:100%}
+  .welcome p{margin:10px 0 22px}
+  .nav{flex-wrap:wrap;padding:15px 0;min-height:62px;gap:12px}
+  .brand{font-size:20px}.status{font-size:10px}
+  #navLogin:not(:empty){width:100%;order:3}
+  #navLogin .field{flex:1}#navLogin input{max-width:none}
+  #overview{margin:22px auto 16px}#overview h1{font-size:25px}
+  #totals{grid-template-columns:1fr 1fr;padding:8px 0;margin-top:15px}
+  #totals>svg{top:25%;width:230px;right:-76px}
+  .metric{padding:11px 18px}.metric+.metric{border:0}
+  .metric:first-of-type{grid-column:1/-1;border-bottom:1px solid #ffffff30}
+  .metric:first-of-type strong{display:inline;margin-left:10px;font-size:18px}
+  .metric:nth-of-type(odd):not(:first-of-type){border-left:1px solid #ffffff30}
+  .metric strong{margin-top:3px}
+  #ledger .bar{flex-wrap:wrap;gap:12px;padding:16px}
+  #ledger .actions{justify-content:space-between;width:100%}
+  h2{font-size:19px}
+  thead{display:none}table,tbody{display:block}
+  tr{display:grid;grid-template-columns:minmax(0,1.4fr) minmax(0,1fr);border-top:1px solid var(--line);padding:14px 16px;gap:12px}
+  td,td:first-child{border:none;padding:0;font-size:13px;align-self:start}
+  td:before{display:block;content:attr(data-label);font:500 12px/1.5 "Segoe UI",system-ui,sans-serif;color:var(--muted);margin-bottom:3px}
+  tr:hover td{background:none}
+}
+</style>
+</head>
+<body class="locked">
+<svg width="0" height="0" aria-hidden="true" style="position:absolute">
+<defs>
+  <pattern id="grid" width="30" height="30" patternUnits="userSpaceOnUse">
+    <path d="M0 30V0H30" fill="none" stroke="#86e7dc" opacity=".22"/>
+  </pattern>
+  <radialGradient id="pulse"><stop stop-color="#94ffda" stop-opacity=".6"/><stop offset="1" stop-color="#71ead9" stop-opacity="0"/></radialGradient>
+  <linearGradient id="sweep" x1="0" y1="0" x2="1" y2=".6">
+    <stop stop-color="#6ffed0" stop-opacity="0"/><stop offset=".58" stop-color="#6ffed0" stop-opacity=".03"/><stop offset="1" stop-color="#6ffed0" stop-opacity=".36"/>
+  </linearGradient>
+  <g id="point"><circle r="17" fill="url(#pulse)"/><circle r="4" fill="#a4ffdd"/><circle r="9" fill="none" stroke="#90ffd9" opacity=".5"/></g>
+  <symbol id="radar" viewBox="0 0 540 540">
+    <path fill="url(#grid)" d="M0 0h540v540H0z"/>
+    <g fill="none" stroke="#86e7dc" stroke-width="1">
+      <g opacity=".36"><circle cx="270" cy="270" r="62"/><circle cx="270" cy="270" r="124"/><circle cx="270" cy="270" r="186"/><circle cx="270" cy="270" r="248"/>
+      <path d="M270 0V540M0 270H540M77 77L463 463M77 463L463 77" stroke-dasharray="4 5"/></g>
+      <circle cx="270" cy="270" r="199" stroke-width="8" stroke-dasharray="1 6" opacity=".52"/>
+      <path d="M270 64v16m0 380v16M64 270h16m380 0h16" stroke-width="2"/>
+      <path d="M270 270L270 84A186 186 0 0 1 435 184Z" fill="url(#sweep)" stroke="none"/>
+      <path d="M270 270L435 184" stroke="#a2ffdd" stroke-width="1.5"/>
+      <path d="M146 212L191 321L270 270L231 164L146 212M270 270L367 347L391 275L326 211L270 270M367 347L258 420L191 321" opacity=".45"/>
+    </g>
+    <use href="#point" x="270" y="270"/><use href="#point" x="191" y="321"/><use href="#point" x="326" y="211"/><use href="#point" x="367" y="347"/>
+    <g fill="#95e4d5"><circle cx="146" cy="212" r="3"/><circle cx="231" cy="164" r="4"/><circle cx="258" cy="420" r="3"/><circle cx="391" cy="275" r="4"/></g>
+  </symbol>
+</defs>
+</svg>
+<header><div class="nav">
+  <div class="brand">
+    <svg width="33" height="33" viewBox="0 0 36 36" aria-hidden="true">
+      <rect width="36" height="36" rx="10" fill="#103946"/>
+      <g fill="none" stroke="#82efd1" stroke-width="2.4"><path d="M18 6a12 12 0 1 0 12 12M18 12a6 6 0 1 0 6 6M18 18L28 8"/></g><circle cx="18" cy="18" r="2.4" fill="#82efd1"/>
+    </svg>Exposure<span>Operations</span>
+  </div>
+  <div id="navLogin"></div>
+  <div class="status" id="lockedStatus"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/></svg>Ops access</div>
+</div></header>
+<main>
+<section id="entry">
+  <div class="welcome">
+    <div class="eyebrow">Operations dashboard</div>
+    <h1>Fleet overview</h1>
+    <p>Review open exposures, overdue fixes and risk across your deployments.</p>
+    <div id="login">
+      <form id="access" autocomplete="off">
+        <label for="token">Ops token</label>
+        <div class="field">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="15" r="5"/><path d="M12 11l8-8m-4 4 3 3m-1-5 3 3"/></svg>
+          <input id="token" data-testid="dashboard-token" type="text" class="mask" placeholder="Enter your ops token" spellcheck="false" autocapitalize="none" autocomplete="off">
+          <button type="button" id="reveal" aria-label="Show token" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12Q12 -3 22 12Q12 27 2 12Z"/><circle cx="12" cy="12" r="3"/></svg></button>
+        </div>
+        <button class="primary" data-testid="dashboard-open">Open fleet<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></button>
+      </form>
+    </div>
+    <p id="failure" role="alert" data-testid="dashboard-error" hidden></p>
+  </div>
+  <div class="art" aria-hidden="true"><svg viewBox="0 0 540 540"><use href="#radar"/></svg></div>
+</section>
+<div id="fleet" hidden>
+  <section id="overview">
+    <div class="bar"><h1>Fleet overview</h1>
+      <div class="actions">
+        <span id="progress" role="status"></span>
+        <button id="refresh" data-testid="dashboard-refresh"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 10a8 8 0 1 0-1 7M20 4v6h-6"/></svg>Refresh</button>
+      </div>
+    </div>
+    <div id="totals">
+      <svg viewBox="0 0 540 540" aria-hidden="true"><use href="#radar"/></svg>
+      <div class="metric"><span>Day</span><strong data-testid="summary-day"></strong></div>
+      <div class="metric"><span>Open exposures</span><strong data-testid="summary-open-exposures"></strong></div>
+      <div class="metric"><span>Overdue</span><strong data-testid="summary-overdue"></strong></div>
+      <div class="metric"><span>Exploited</span><strong data-testid="summary-exploited-open"></strong></div>
+      <div class="metric"><span>Total risk</span><strong data-testid="summary-risk"></strong></div>
+    </div>
+  </section>
+  <section id="ledger">
+    <div class="bar">
+      <div><h2>Open exposures</h2><div class="count" id="count" aria-live="polite"></div></div>
+      <div class="actions">
+        <label for="ecosystem">Ecosystem</label>
+        <select id="ecosystem" data-testid="exposures-ecosystem">
+          <option value="">All ecosystems</option><option value="plain">plain</option><option value="wren">wren</option><option value="heron">heron</option><option value="crane">crane</option>
+        </select>
+      </div>
+    </div>
+    <table aria-label="Open exposures">
+      <thead><tr><th>Deployment</th><th>Advisory</th><th>Package</th><th>Version</th><th>Fix by</th><th>State</th></tr></thead>
+      <tbody id="rows" data-testid="exposures"></tbody>
+    </table>
+    <div id="empty" hidden>
+      <svg width="44" height="44" viewBox="0 0 44 44" aria-hidden="true"><circle cx="22" cy="22" r="22" fill="#e2f6ee"/><path d="M12 22l7 7 13-14" fill="none" stroke="#007162" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <h2>No open exposures</h2><p id="emptyText"></p>
+    </div>
+  </section>
+</div>
+</main>
+<script>
+"use strict";
+const byId = id => document.getElementById(id);
+const token = byId("token"), form = byId("access"), filter = byId("ecosystem");
+const summary = document.querySelectorAll("#totals strong");
+const rows = byId("rows"), failure = byId("failure");
+let authorized = null, active = null;
+
+function showFleet(show) {
+  const parent = byId(show ? "navLogin" : "login");
+  if (form.parentNode !== parent) parent.append(form);
+  document.body.classList.toggle("locked", !show);
+  byId("lockedStatus").hidden = byId("entry").hidden = show;
+  byId("fleet").hidden = !show;
+}
+
+function clearFleet() {
+  active?.abort();
+  authorized = active = null;
+  rows.replaceChildren();
+  summary.forEach(field => field.textContent = "");
+  byId("count").textContent = byId("progress").textContent = "";
+  failure.hidden = true;
+  showFleet(false);
+}
+
+function exposureRow(item) {
+  const prefix = "exposure-" + item.deployment_id + "/" + item.advisory_id;
+  const row = document.createElement("tr");
+  row.dataset.testid = prefix;
+  function cell(label, text, suffix) {
+    const td = row.insertCell();
+    td.dataset.label = label;
+    if (suffix) td.dataset.testid = prefix + "-" + suffix;
+    td.textContent = text;
+    return td;
+  }
+  cell("Deployment", item.deployment_id);
+  cell("Advisory", item.advisory_id);
+  const eco = document.createElement("span");
+  eco.className = "eco " + item.ecosystem;
+  eco.textContent = item.ecosystem;
+  cell("Package", " " + item.package, "package").prepend(eco);
+  cell("Version", item.version, "version");
+  cell("Fix by", item.fix_by, "due");
+  const state = item.exploited ? "exploited" : item.overdue ? "overdue" : "open";
+  const badge = document.createElement("span");
+  badge.className = "badge " + state;
+  badge.textContent = state;
+  cell("State", "", "state").append(badge);
+  return row;
+}
+
+async function read(path, value, signal) {
+  const response = await fetch(path, {headers: {Authorization: "Bearer " + value}, signal, cache: "no-store"});
+  if (!response.ok) throw new Error(String(response.status));
+  // Preserve exact decimal text even for day values beyond Number.MAX_SAFE_INTEGER.
+  const json = await response.text();
+  return JSON.parse(json.replace(/("(?:day|fix_by)"\s*:\s*)([0-9]+)/g, '$1"$2"'));
+}
+
+async function loadFleet(opening) {
+  const value = token.value;
+  if (!opening && authorized !== value) return;
+  active?.abort();
+  const request = active = new AbortController();
+  failure.hidden = true;
+  byId("progress").textContent = "Updating…";
+  form.setAttribute("aria-busy", "true");
+  const params = new URLSearchParams({limit: "50"});
+  if (filter.value) params.set("ecosystem", filter.value);
+  try {
+    const [stats, page] = await Promise.all([
+      read("/summary", value, request.signal),
+      read("/exposures?" + params, value, request.signal)
+    ]);
+    if (active !== request || value !== token.value) return;
+    const items = page.exposures.slice(0, 50);
+    rows.replaceChildren(...items.map(exposureRow));
+    summary.forEach(field => {
+      const key = field.dataset.testid.slice(8).replaceAll("-", "_");
+      field.textContent = stats[key];
+    });
+    byId("count").textContent = page.has_more ? "First 50 shown" :
+      items.length + (items.length === 1 ? " result" : " results");
+    byId("empty").hidden = items.length !== 0;
+    byId("emptyText").textContent = filter.value ?
+      "No matches in " + filter.value + ". Choose another ecosystem to see more." :
+      "No reported packages currently match an advisory.";
+    authorized = value;
+    showFleet(true);
+  } catch (error) {
+    if (active !== request) return;
+    clearFleet();
+    failure.textContent = ["401", "403"].includes(error.message) || !value ?
+      "Access denied. Enter a valid ops token." : "Unable to read the fleet. Check your token and try again.";
+    failure.hidden = false;
+  } finally {
+    if (active === request || !active) {
+      byId("progress").textContent = "";
+      form.removeAttribute("aria-busy");
+    }
+  }
+}
+
+form.addEventListener("submit", event => {
+  event.preventDefault();
+  loadFleet(true);
+});
+token.addEventListener("input", () => {
+  const editing = document.activeElement === token;
+  clearFleet();
+  if (editing) token.focus();
+});
+byId("reveal").addEventListener("click", event => {
+  const masked = token.classList.toggle("mask");
+  event.currentTarget.setAttribute("aria-pressed", String(!masked));
+  event.currentTarget.setAttribute("aria-label", masked ? "Show token" : "Hide token");
+});
+byId("refresh").addEventListener("click", () => loadFleet(false));
+filter.addEventListener("change", () => loadFleet(false));
+</script>
+</body>
+</html>
