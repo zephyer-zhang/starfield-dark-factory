@@ -2,8 +2,10 @@
 
 import base64
 import binascii
+from concurrent.futures import ProcessPoolExecutor
 import hashlib
 import json
+import multiprocessing
 import sqlite3
 import zlib
 
@@ -22,9 +24,48 @@ def pack(data):
 
 def unpack(record):
     stream = zlib.decompressobj()
-    data = stream.decompress(base64.b64decode(record, validate=True))
+    compressed = base64.b64decode(record, validate=True)
+    require(base64.b64encode(compressed) == record)
+    data = stream.decompress(compressed)
     require(stream.eof and not stream.unused_data)
     return data
+
+
+def parse_entry(record):
+    request, status, answer = unpack(record).split(b"\n")
+    # Exact re-encoding also rules out repeated object keys, which cannot
+    # survive a JSON object round trip.
+    operation, resource, key, body = json.loads(request)
+    require(request == encode([operation, resource, key, body]))
+    require(operation in WRITERS and isinstance(key, str) and 1 <= len(key) <= 200)
+    if operation not in ("exploited", "scans", "changes"):
+        require(resource is None)
+    validate(operation, body)
+    return operation, resource, key, body, request, status, answer
+
+
+def parse_batch(batch):
+    try:
+        return [parse_entry(record) for record in batch]
+    except Refusal:
+        raise ValueError("invalid record") from None
+
+
+def entries(records):
+    # For large transfers pipeline independent decoding on the second CPU.
+    # Keep at most two batches in flight. State checks and all mutations
+    # stay on the caller in the exact order of the journal.
+    if len(records) < 4096:
+        yield from map(parse_entry, records)
+        return
+    with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn")) as pool:
+        pending = None
+        for offset in range(0, len(records), 256):
+            future = pool.submit(parse_batch, records[offset:offset + 256])
+            if pending is not None:
+                yield from pending.result()
+            pending = future
+        yield from pending.result()
 
 
 class History:
@@ -72,33 +113,25 @@ class History:
 
     @classmethod
     def restore(cls, records):
-        records = iter(records)
-        first = next(records, None)
-        if first is None:
+        if not records:
             return cls()
-        seed = decode(unpack(first))
+        first = records[0]
+        seed_data = unpack(first)
+        seed = decode(seed_data)
         reset(seed)
+        require(encode(seed) == seed_data)
         history = cls(seed, first)
-        for record in records:
-            request, status, answer = unpack(record).split(b"\n")
-            operation, resource, key, body = json.loads(request)
-            require(operation in WRITERS and isinstance(key, str) and 1 <= len(key) <= 200)
+        for index, entry in enumerate(entries(records[1:]), 1):
+            operation, resource, key, body, request, status, answer = entry
             identity = (WRITERS[operation], key)
             require(identity not in history.retries)
-            if operation not in ("exploited", "scans", "changes"):
-                require(resource is None)
             history.fleet.check_path(operation, resource)
-            validate(operation, body)
-            # A chosen plan is a historical decision, with no effect on
-            # inventory. Restore its recorded output without reranking.
-            if operation == "plans" and status == b"201":
-                history.fleet.restore_plan(body, decode(answer))
-            else:
-                actual, result = history.decide(operation, resource, body)
-                require(actual == int(status))
-                require(result == json.loads(answer))
-            history.retries[identity] = (request, int(status), answer)
-            history.append(record)
+            # Replay even plan decisions. Comparing the exact wire bytes rejects
+            # type coercions, duplicate fields and alternate status spellings.
+            actual, result = history.decide(operation, resource, body)
+            require(status == str(actual).encode() and answer == encode(result))
+            history.retries[identity] = (request, actual, answer)
+            history.append(records[index])
         return history
 
     @classmethod
@@ -125,7 +158,7 @@ class Store:
 
     def reload(self):
         rows = self.db.execute("SELECT record FROM events ORDER BY seq")
-        self.history = History.restore(row[0] for row in rows)
+        self.history = History.restore([row[0] for row in rows])
 
     @staticmethod
     def candidate(operation, document):
