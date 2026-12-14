@@ -12,10 +12,25 @@ import zlib
 from contract import Refusal, decode, encode, fields, require, reset, validate
 from fleet import Fleet
 
-# Each writing endpoint admits exactly one logical caller, even after rotation.
-WRITERS = {"tokens": "ops", "releases": "feed", "advisories": "feed",
-           "exploited": "feed", "scans": "scanner", "changes": "ops", "plans": "ops"}
-FORMAT = "exposure-v1"
+LEGACY_WRITERS = {"tokens": "ops", "releases": "feed", "advisories": "feed",
+                  "exploited": "feed", "scans": "scanner", "changes": "ops", "plans": "ops"}
+WRITERS = {operation: (role,) for operation, role in LEGACY_WRITERS.items()}
+WRITERS.update(yanks=("feed",), freezes=("ops", "team"))
+LEGACY = "exposure-v1"
+FORMAT = "exposure-v2"
+
+
+def legacy_result(result):
+    """Render a historical plain result in the exact pre-migration wire shape."""
+    if "deployment" in result or "plan" in result:
+        kind, items = ("deployment", "packages") if "deployment" in result else ("plan", "upgrades")
+        value = result[kind]
+        rows = [{k: v for k, v in row.items() if k != "ecosystem"} for row in value[items]]
+        return {kind: {**value, items: rows}}
+    for kind in ("release", "advisory"):
+        if kind in result:
+            return {kind: {k: v for k, v in result[kind].items() if k != "ecosystem"}}
+    return result
 
 
 def pack(data):
@@ -32,16 +47,28 @@ def unpack(record):
 
 
 def parse_entry(record):
-    request, status, answer = unpack(record).split(b"\n")
+    parts = unpack(record).split(b"\n")
+    legacy = len(parts) == 3
+    if legacy:
+        request, status, answer = parts
+    else:
+        caller, request, status, answer = parts
     # Exact re-encoding also rules out repeated object keys, which cannot
     # survive a JSON object round trip.
     operation, resource, key, body = json.loads(request)
     require(request == encode([operation, resource, key, body]))
     require(operation in WRITERS and isinstance(key, str) and 1 <= len(key) <= 200)
+    if legacy:
+        actor = (LEGACY_WRITERS[operation], None)
+    else:
+        role, team = json.loads(caller)
+        require(caller == encode([role, team]) and role in WRITERS[operation])
+        require(isinstance(team, str) if role == "team" else team is None)
+        actor = (role, team)
     if operation not in ("exploited", "scans", "changes"):
         require(resource is None)
-    validate(operation, body)
-    return operation, resource, key, body, request, status, answer
+    validate(operation, body, legacy)
+    return legacy, actor, operation, resource, key, body, request, status, answer
 
 
 def parse_batch(batch):
@@ -89,30 +116,30 @@ class History:
         return (b'{"format":"' + FORMAT.encode() + b'","sha256":"' +
                 self.checksum.hexdigest().encode() + b'","records":[' + records + b']}')
 
-    def decide(self, operation, resource, body):
+    def decide(self, actor, operation, resource, body):
         try:
-            return self.fleet.execute(operation, resource, body)
+            return self.fleet.execute(actor, operation, resource, body)
         except Refusal as error:
             return error.response()
 
-    def run(self, operation, resource, key, body):
+    def run(self, actor, operation, resource, key, body):
         request = encode([operation, resource, key, body])
-        identity = (WRITERS[operation], key)
+        identity = (actor, key)
         if identity in self.retries:
             original, status, answer = self.retries[identity]
             if original != request:
                 raise Refusal(409, "idempotency_key_reuse")
             return status, answer, None
 
-        status, result = self.decide(operation, resource, body)
+        status, result = self.decide(actor, operation, resource, body)
         answer = encode(result)
         self.retries[identity] = (request, status, answer)
-        record = pack(request + b"\n" + str(status).encode() + b"\n" + answer)
+        record = pack(b"\n".join((encode(actor), request, str(status).encode(), answer)))
         self.append(record)
         return status, answer, record
 
     @classmethod
-    def restore(cls, records):
+    def restore(cls, records, source=FORMAT):
         if not records:
             return cls()
         first = records[0]
@@ -121,14 +148,25 @@ class History:
         reset(seed)
         require(encode(seed) == seed_data)
         history = cls(seed, first)
+        # Legacy records must form a prefix. The logical caller of each
+        # original route was unique. New records store it explicitly.
+        modern = False
         for index, entry in enumerate(entries(records[1:]), 1):
-            operation, resource, key, body, request, status, answer = entry
-            identity = (WRITERS[operation], key)
+            legacy, actor, operation, resource, key, body, request, status, answer = entry
+            if legacy:
+                require(not modern)
+            else:
+                require(source == FORMAT)
+                modern = True
+            require(actor in history.fleet.tokens)
+            identity = (actor, key)
             require(identity not in history.retries)
             history.fleet.check_path(operation, resource)
             # Replay even plan decisions. Comparing the exact wire bytes rejects
             # type coercions, duplicate fields and alternate status spellings.
-            actual, result = history.decide(operation, resource, body)
+            actual, result = history.decide(actor, operation, resource, body)
+            if legacy:
+                result = legacy_result(result)
             require(status == str(actual).encode() and answer == encode(result))
             history.retries[identity] = (request, actual, answer)
             history.append(records[index])
@@ -137,15 +175,16 @@ class History:
     @classmethod
     def imported(cls, document):
         fields(document, "format", "sha256", "records")
-        require(document["format"] == FORMAT and isinstance(document["records"], list))
+        source = document["format"]
+        require(source in (FORMAT, LEGACY) and isinstance(document["records"], list))
         require(all(isinstance(item, str) for item in document["records"]))
         records = [item.encode("ascii") for item in document["records"]]
-        digest = hashlib.sha256(FORMAT.encode())
+        digest = hashlib.sha256(source.encode())
         for record in records:
             digest.update(b"\n")
             digest.update(record)
         require(digest.hexdigest() == document["sha256"])
-        return cls.restore(records)
+        return cls.restore(records, source)
 
 
 class Store:
@@ -179,9 +218,9 @@ class Store:
         self.history = candidate
         return 204, b""
 
-    def write(self, operation, resource, key, body):
+    def write(self, actor, operation, resource, key, body):
         try:
-            status, answer, record = self.history.run(operation, resource, key, body)
+            status, answer, record = self.history.run(actor, operation, resource, key, body)
             if record is not None:
                 with self.db:
                     self.db.execute("INSERT INTO events(record) VALUES (?)", (record,))

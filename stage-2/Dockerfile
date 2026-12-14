@@ -1,5 +1,5 @@
 FROM python:3.12-slim
 WORKDIR /app
-COPY contract.py fleet.py journal.py policy.py server.py ./
+COPY versions.py contract.py fleet.py journal.py policy.py server.py ./
 ENV PORT=8080 PYTHONDONTWRITEBYTECODE=1
 CMD ["python", "-u", "server.py"]

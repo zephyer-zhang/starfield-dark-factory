@@ -1,11 +1,12 @@
 """The current fleet, with exposure openings retained across vulnerable scans."""
 
 from dataclasses import dataclass, field
-from collections import defaultdict
+from bisect import bisect_right
 from operator import itemgetter
 from typing import NamedTuple
 
-from contract import Refusal, bounds, found, number
+from contract import Refusal, found, package_id
+from versions import bounds, version_key
 from policy import Targets, upgrades
 
 
@@ -19,7 +20,8 @@ class Advisory:
     record: dict
 
     def __post_init__(self):
-        self.ranges = [bounds(interval) for interval in self.record["ranges"]]
+        self.package = package_id(self.record)
+        self.ranges = [bounds(self.package[0], interval) for interval in self.record["ranges"]]
         severity = self.record["severity"]
         self.grace = 7 if severity >= 90 else 30 if severity >= 70 else 90 if severity >= 40 else 180
 
@@ -72,20 +74,21 @@ class ExposureGroup(NamedTuple):
 
 @dataclass
 class Package:
-    releases: set = field(default_factory=set)
+    ecosystem: str
+    releases: dict = field(default_factory=dict)  # semantic key -> published spelling
+    yanked: set = field(default_factory=set)
     notices: dict = field(default_factory=dict)
     matches: dict = field(default_factory=dict)
     profiles: dict = field(default_factory=dict)
     targets: Targets | None = None
 
-    def scan(self, previous, version, day):
-        if version not in self.matches:
-            value = number(version)
+    def scan(self, previous, value, day):
+        if value not in self.matches:
             ids = tuple(aid for aid, adv in self.notices.items() if adv.affects(value))
             if ids not in self.profiles:
                 self.profiles[ids] = Profile(ids, tuple(self.notices[aid].grace for aid in ids))
-            self.matches[version] = self.profiles[ids]
-        profile = self.matches[version]
+            self.matches[value] = self.profiles[ids]
+        profile = self.matches[value]
         if not profile.ids:
             return None
         if previous and previous.profile is profile:
@@ -100,18 +103,42 @@ class Deployment:
     last_scan: int | None = None
     openings: dict = field(default_factory=dict)
 
+    freezes: list = field(default_factory=list)
+
+    def freeze(self, start, end):
+        # Keep disjoint inclusive intervals. Calendar cost never depends on
+        # how many days a freeze covers.
+        intervals = self.freezes
+        i = bisect_right(intervals, start, key=itemgetter(0))
+        if i and intervals[i - 1][1] + 1 >= start:
+            i -= 1
+        j = i
+        while j < len(intervals) and intervals[j][0] <= end + 1:
+            start = min(start, intervals[j][0])
+            end = max(end, intervals[j][1])
+            j += 1
+        intervals[i:j] = [(start, end)]
+
+    def frozen(self, day):
+        i = bisect_right(self.freezes, day, key=itemgetter(0))
+        return i > 0 and day <= self.freezes[i - 1][1]
+
     def deadlines(self):
         return {aid: due for profile, dates in self.openings.values()
                 for aid, due in zip(profile.ids, dates)}
 
     def record(self):
-        packages = [{"package": p, "version": v} for p, v in sorted(self.versions.items())]
+        packages = [{"ecosystem": e, "package": p, "version": v}
+                    for (e, p), v in sorted(self.versions.items())]
         return {**self.config, "packages": packages, "last_scan_day": self.last_scan}
 
     def scan(self, day, versions, catalog):
         next_openings = {}
         for name, version in versions.items():
-            group = catalog[name].scan(self.openings.get(name), version, day)
+            package = catalog.get(name)
+            value = version_key(name[0], version)
+            conflict(package is None or value not in package.releases, "unknown_release")
+            group = package.scan(self.openings.get(name), value, day)
             if group is not None:
                 next_openings[name] = group
         self.openings = next_openings
@@ -125,7 +152,7 @@ class Fleet:
         self.tokens = {}
         self.used = set()
         self.deployments = {}
-        self.catalog = defaultdict(Package)
+        self.catalog = {}
         self.advisories = {}
         self.plans = {}
         self.cached_summary = None
@@ -157,11 +184,16 @@ class Fleet:
         if operation in ("advisory", "exploited"):
             found(resource in self.advisories)
 
-    def execute(self, operation, resource, body):
+    def execute(self, actor, operation, resource, body):
         day = body["day"]
         conflict(day < self.day, "stale_time")
         # Each operation makes all its state checks before changing the fleet.
-        result = getattr(self, "post_" + operation)(resource, body)
+        if operation == "freezes":
+            dep = self.deployment(body["deployment_id"], actor[1])
+            dep.freeze(body["from"], body["until"])
+            result = 201, {"freeze": body}
+        else:
+            result = getattr(self, "post_" + operation)(resource, body)
         self.day = day
         self.cached_summary = None
         return result
@@ -175,21 +207,33 @@ class Fleet:
         return 200, {"token": {k: v for k, v in body.items() if k != "token"}}
 
     def post_releases(self, _, body):
-        package = self.catalog[body["package"]]
-        conflict(body["version"] in package.releases, "already_released")
-        package.releases.add(body["version"])
+        name = package_id(body)
+        package = self.catalog.setdefault(name, Package(name[0]))
+        value = version_key(name[0], body["version"])
+        conflict(value in package.releases, "already_released")
+        package.releases[value] = body["version"]
         package.targets = None
-        return 201, {"release": body}
+        return 201, {"release": {**body, "ecosystem": name[0]}}
+
+    def post_yanks(self, _, body):
+        name = package_id(body)
+        package = self.catalog.get(name)
+        value = version_key(name[0], body["version"])
+        conflict(package is None or value not in package.releases, "unknown_release")
+        conflict(value in package.yanked, "already_yanked")
+        package.yanked.add(value)
+        package.targets = None
+        return 200, {"yank": {**body, "ecosystem": name[0], "version": package.releases[value]}}
 
     def post_advisories(self, _, body):
-        aid, name = body["advisory_id"], body["package"]
+        aid, name = body["advisory_id"], package_id(body)
         conflict(aid in self.advisories, "already_exists")
-        record = body.copy()
+        record = {**body, "ecosystem": name[0]}
         record["published_day"] = record.pop("day")
         record["exploited_day"] = None
         adv = Advisory(record)
         self.advisories[aid] = adv
-        package = self.catalog[name]
+        package = self.catalog.setdefault(name, Package(name[0]))
         package.notices[aid] = adv
         package.targets = None
         package.matches.clear()
@@ -197,21 +241,21 @@ class Fleet:
             profile.projections.clear()
         package.profiles.clear()
         for dep in self.deployments.values():
-            if name in dep.versions and adv.affects(number(dep.versions[name])):
-                dep.openings[name] = package.scan(dep.openings.get(name), dep.versions[name], body["day"])
+            if name in dep.versions:
+                value = version_key(name[0], dep.versions[name])
+                if adv.affects(value):
+                    dep.openings[name] = package.scan(dep.openings.get(name), value, body["day"])
         return 201, {"advisory": record}
 
     def post_exploited(self, aid, body):
         adv = self.advisories[aid]
         conflict(adv.exploited, "already_exploited")
         adv.record["exploited_day"] = body["day"]
-        self.catalog[adv.record["package"]].targets = None
+        self.catalog[adv.package].targets = None
         return 200, {"advisory": adv.record}
 
     def post_scans(self, did, body):
-        versions = {row["package"]: row["version"] for row in body["packages"]}
-        conflict(any(p not in self.catalog or v not in self.catalog[p].releases
-                     for p, v in versions.items()), "unknown_release")
+        versions = {package_id(row): row["version"] for row in body["packages"]}
         dep = self.deployments[did]
         dep.scan(body["day"], versions, self.catalog)
         return 200, {"deployment": dep.record()}
@@ -230,7 +274,7 @@ class Fleet:
         self.plans[day] = plan
         return 201, {"plan": plan}
 
-    def exposures(self, team, did, limit, cursor):
+    def exposures(self, team, did, limit, cursor, ecosystem):
         if did is not None:
             self.deployment(did, team)
         rows = []
@@ -242,14 +286,17 @@ class Fleet:
             for aid in sorted(dates):
                 if (key, aid) <= cursor:
                     continue
+                adv = self.advisories[aid]
+                eco, pkg = adv.package
+                if ecosystem is not None and eco != ecosystem:
+                    continue
                 if len(rows) == limit:
                     return {"exposures": rows, "has_more": True}
-                adv = self.advisories[aid]
-                pkg = adv.record["package"]
                 deadline = dates[aid]
                 opened = deadline - adv.grace
                 rows.append({"deployment_id": key, "advisory_id": aid, "package": pkg,
-                             "version": dep.versions[pkg], "opened_day": opened,
+                             "ecosystem": eco, "version": dep.versions[adv.package],
+                             "opened_day": opened,
                              "fix_by": deadline, "exploited": adv.exploited,
                              "overdue": self.day > deadline})
         return {"exposures": rows, "has_more": False}

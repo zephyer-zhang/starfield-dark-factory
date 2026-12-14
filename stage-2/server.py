@@ -13,7 +13,7 @@ from journal import Store, WRITERS
 def route(method, path):
     parts = path.split("/")
     if method == "POST":
-        if path in ("/tokens", "/releases", "/advisories", "/plans"):
+        if path in ("/tokens", "/releases", "/advisories", "/plans", "/yanks", "/freezes"):
             return parts[1], None
         if len(parts) == 4 and parts[2]:
             if ((parts[1] == "deployments" and parts[3] in ("changes", "scans"))
@@ -57,7 +57,7 @@ class Service:
             role, team = fleet.caller(auth[0] if len(auth) == 1 else "")
             operation, resource = route(method, path)
             if method == "POST":
-                allowed = role == WRITERS[operation]
+                allowed = role in WRITERS[operation]
             else:
                 allowed = role == "ops" or (role == "team" and operation in ("deployment", "exposures"))
             if not allowed:
@@ -70,7 +70,7 @@ class Service:
                 validate(operation, body)
                 keys = headers.get_all("Idempotency-Key", [])
                 require(len(keys) == 1 and 1 <= len(keys[0]) <= 200)
-                return self.store.write(operation, resource, keys[0], body)
+                return self.store.write((role, team), operation, resource, keys[0], body)
 
             require(not raw)
             if operation == "deployment":
