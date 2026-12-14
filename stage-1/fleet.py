@@ -3,7 +3,7 @@
 from dataclasses import dataclass, field
 from collections import defaultdict
 
-from contract import Refusal, bounds, found, number
+from contract import Refusal, bounds, fields, found, number, require
 from policy import upgrades
 
 
@@ -38,13 +38,31 @@ class Package:
     releases: set = field(default_factory=set)
     notices: dict = field(default_factory=dict)
     matches: dict = field(default_factory=dict)
+    closable: set | None = None
 
     def affected_by(self, version):
         if version not in self.matches:
             value = number(version)
-            self.matches[version] = tuple(aid for aid, adv in self.notices.items()
-                                          if adv.affects(value))
+            self.matches[version] = frozenset(aid for aid, adv in self.notices.items()
+                                              if adv.affects(value))
         return self.matches[version]
+
+    def closes(self, current, target):
+        return (target in self.releases and number(target) > number(current)
+                and not self.affected_by(current).issubset(self.affected_by(target)))
+
+    def has_upgrade(self, current):
+        if self.closable is None:
+            # An advisory can be closed unless every newer version retains it.
+            # Sweep once per catalogue change, even for many underfilled days.
+            self.closable = set()
+            retained = set(self.notices)
+            for version in sorted(self.releases, key=number, reverse=True):
+                affected = self.affected_by(version)
+                if not affected.issubset(retained):
+                    self.closable.add(version)
+                retained.intersection_update(affected)
+        return current in self.closable
 
 
 @dataclass
@@ -126,6 +144,7 @@ class Fleet:
         package = self.catalog[body["package"]]
         conflict(body["version"] in package.releases, "already_released")
         package.releases.add(body["version"])
+        package.closable = None
         return 201, {"release": body}
 
     def post_advisories(self, _, body):
@@ -138,6 +157,7 @@ class Fleet:
         self.advisories[aid] = adv
         self.catalog[name].notices[aid] = adv
         self.catalog[name].matches.clear()
+        self.catalog[name].closable = None
         for dep in self.deployments.values():
             if name in dep.versions and adv.affects(number(dep.versions[name])):
                 dep.opened[aid] = body["day"]
@@ -170,6 +190,35 @@ class Fleet:
         plan = {**body, "upgrades": upgrades(self, day, body["slots"])}
         self.plans[day] = plan
         return 201, {"plan": plan}
+
+    def restore_plan(self, body, result):
+        """Validate a historical decision against inventory at the time it was made."""
+        day = body["day"]
+        require(day >= self.day and day not in self.plans)
+        fields(result, "plan")
+        plan = result["plan"]
+        fields(plan, "day", "slots", "upgrades")
+        require(plan["day"] == day and plan["slots"] == body["slots"])
+        choices = plan["upgrades"]
+        require(isinstance(choices, list) and len(choices) <= body["slots"])
+        selected = set()
+        for item in choices:
+            fields(item, "deployment_id", "package", "version")
+            did, name = item["deployment_id"], item["package"]
+            dep = self.deployment(did, None)
+            require(day % 7 in dep.config["windows"] and name in dep.versions)
+            require((did, name) not in selected)
+            require(self.catalog[name].closes(dep.versions[name], item["version"]))
+            selected.add((did, name))
+        if len(choices) < body["slots"]:
+            for did, dep in self.deployments.items():
+                if day % 7 not in dep.config["windows"]:
+                    continue
+                for name, current in dep.versions.items():
+                    if (did, name) not in selected:
+                        require(not self.catalog[name].has_upgrade(current))
+        self.day = day
+        self.plans[day] = plan
 
     def exposures(self, team, did, limit, cursor):
         if did is not None:

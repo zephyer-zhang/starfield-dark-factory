@@ -92,16 +92,7 @@ class History:
             # A chosen plan is a historical decision, with no effect on
             # inventory. Restore its recorded output without reranking.
             if operation == "plans" and status == b"201":
-                day = body["day"]
-                require(day >= history.fleet.day and day not in history.fleet.plans)
-                result = decode(answer)
-                fields(result, "plan")
-                plan = result["plan"]
-                fields(plan, "day", "slots", "upgrades")
-                require(plan["day"] == day and plan["slots"] == body["slots"])
-                require(isinstance(plan["upgrades"], list) and len(plan["upgrades"]) <= plan["slots"])
-                history.fleet.day = day
-                history.fleet.plans[day] = plan
+                history.fleet.restore_plan(body, decode(answer))
             else:
                 actual, result = history.decide(operation, resource, body)
                 require(actual == int(status))
@@ -136,16 +127,18 @@ class Store:
         rows = self.db.execute("SELECT record FROM events ORDER BY seq")
         self.history = History.restore(row[0] for row in rows)
 
-    def replace(self, operation, document):
+    @staticmethod
+    def candidate(operation, document):
         if operation == "reset":
             reset(document)
-            candidate = History(document)
-        else:
-            try:
-                candidate = History.imported(document)
-            except (Refusal, ValueError, TypeError, KeyError, IndexError, zlib.error,
-                    binascii.Error, RecursionError):
-                raise Refusal(422, "validation_failed") from None
+            return History(document)
+        try:
+            return History.imported(document)
+        except (Refusal, ValueError, TypeError, KeyError, IndexError, zlib.error,
+                binascii.Error, RecursionError):
+            raise Refusal(422, "validation_failed") from None
+
+    def replace(self, candidate):
         with self.db:
             self.db.execute("DELETE FROM events")
             self.db.executemany("INSERT INTO events(record) VALUES (?)",

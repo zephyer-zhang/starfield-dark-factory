@@ -40,13 +40,17 @@ class Service:
         path = unquote(path)
         if method == "GET" and path == "/health":
             return 200, b'{"status":"ok"}'
+        if method == "POST" and path in ("/_test/reset", "/_test/import"):
+            require(raw is not None)
+            # A candidate is independent of the live fleet. Only the final
+            # replacement needs to block other callers.
+            candidate = self.store.candidate(path.split("/")[-1], decode(raw))
+            with self.lock:
+                return self.store.replace(candidate)
         with self.lock:
             if method == "GET" and path == "/_test/export":
                 require(raw == b"")
                 return 200, self.store.history.export()
-            if method == "POST" and path in ("/_test/reset", "/_test/import"):
-                require(raw is not None)
-                return self.store.replace(path.split("/")[-1], decode(raw))
 
             fleet = self.store.history.fleet
             auth = headers.get_all("Authorization", [])
@@ -82,6 +86,7 @@ class Service:
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
 
     def read_body(self):
         lengths = self.headers.get_all("Content-Length", [])
