@@ -3,6 +3,8 @@
 from bisect import bisect_left
 from functools import lru_cache
 from heapq import heapify, heappop, heappush
+from itertools import accumulate
+from operator import xor
 
 from versions import version_key
 
@@ -45,6 +47,7 @@ class Targets:
             # with identical advisories and outgoing requirements.
             self.installable = {i: True for i, value in enumerate(values)
                                 if value not in package.yanked}
+            self.affected = list(accumulate(toggles[:-1], xor))
             return
         # Within one interval between advisory boundaries no release can
         # close anything, so all starting versions have the same options.

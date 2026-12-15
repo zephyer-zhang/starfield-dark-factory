@@ -202,6 +202,7 @@ class Fleet:
         self.plans = set()
         self.summaries = {}
         self.related = set()
+        self.domains = None
         if seed is not None:
             for role in ("feed", "ops", "scanner"):
                 self.tokens[role, None] = seed[role + "_token"]
@@ -241,6 +242,8 @@ class Fleet:
         else:
             result = getattr(self, "post_" + operation)(resource, body)
         self.day = day
+        if operation in ("releases", "advisories", "exploited", "yanks"):
+            self.domains = None
         self.summaries.pop(day, None)
         return result
 
