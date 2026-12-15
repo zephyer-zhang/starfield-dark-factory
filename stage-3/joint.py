@@ -212,11 +212,52 @@ class Search:
         return None
 
 
+def clean_sweep(fleet, eligible, slots):
+    """Try closing every eligible exposure without opening another one.
+
+    A fleet can share one clean target per affected package when the newest
+    installable releases are compatible. Otherwise use the full search.
+    """
+    targets = {}
+    output = []
+    for did, dep in eligible.items():
+        final = {}
+        for name, text in dep.versions.items():
+            current = version_key(name[0], text)
+            if name not in dep.openings:
+                final[name] = current
+                continue
+            if name[0] == "plain" or name not in targets:
+                slots -= 1
+                if slots < 0:
+                    return None
+            if name not in targets:
+                package = fleet.catalog[name]
+                target = max(package.releases.keys() - package.yanked, default=None)
+                if target is None or any(a.affects(target) for a in package.notices.values()):
+                    return None
+                targets[name] = target, package.releases[target]
+            target, version = targets[name]
+            if target <= current:
+                return None
+            final[name] = target
+            output.append(record(did, name, version))
+        for name, version in final.items():
+            for peer, (lo, hi) in fleet.catalog[name].requires.get(version, {}).items():
+                if name in dep.openings or peer in dep.openings:
+                    if peer not in final or not lo <= final[peer] < hi:
+                        return None
+    return output
+
+
 def joint_upgrades(fleet, day, slots):
     if not slots:
         return []
     eligible = {did: dep for did, dep in fleet.deployments.items()
                 if dep.openings and day % 7 in dep.config["windows"] and not dep.frozen(day)}
+    complete = clean_sweep(fleet, eligible, slots)
+    if complete is not None:
+        return complete
     names = {name for dep in eligible.values() for name in dep.versions}
     catalog = {name: Domain(fleet.catalog[name]) for name in names}
     for name, domain in catalog.items():
