@@ -316,7 +316,7 @@ class Fleet:
         dep.scan(body["day"], body["versions"], self.catalog)
         if self.retain_history:
             dep.save(body["day"])
-        return 200, {"deployment": dep.record()}
+        return 200, {"deployment": dep}
 
     def post_changes(self, did, body):
         dep = self.deployments[did]
@@ -326,7 +326,7 @@ class Fleet:
                 dep.config[key] = body[key]
         if self.retain_history:
             dep.save(body["day"])
-        return 200, {"deployment": dep.record()}
+        return 200, {"deployment": dep}
 
     def post_plans(self, _, body):
         day = body["day"]

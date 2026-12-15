@@ -2,6 +2,7 @@
 
 import base64
 import binascii
+from collections import deque
 from concurrent.futures import ProcessPoolExecutor
 from functools import lru_cache
 import hashlib
@@ -35,18 +36,30 @@ def row_bytes(legacy, ecosystem, package, version, deployment_id):
     return encode(row)
 
 
+def deployment_shell(dep):
+    return encode({"deployment": {**dep.config, "last_scan_day": dep.last_scan, "packages": []}})
+
+
+def inventory_bytes(versions, legacy):
+    rows = [row_bytes(legacy, name[0], name[1], versions[name], None)
+            for name in sorted(versions)]
+    return b"[" + b",".join(rows) + b"]"
+
+
 def response_bytes(result, generation=3):
     """Serialize repeated inventory and upgrade rows once across the history."""
     legacy = generation == 1
     if generation < 3 and "release" in result:
         result = {"release": {k: v for k, v in result["release"].items() if k != "requires"}}
-    if "deployment" in result or "plan" in result:
-        kind, items = ("deployment", "packages") if "deployment" in result else ("plan", "upgrades")
-        value = result[kind]
-        shell = encode({kind: {**value, items: []}})
+    if "deployment" in result:
+        dep = result["deployment"]
         # The only other array here, deployment windows, is non-empty.
+        return deployment_shell(dep).replace(b"[]", inventory_bytes(dep.versions, legacy), 1)
+    if "plan" in result:
+        value = result["plan"]
+        shell = encode({"plan": {**value, "upgrades": []}})
         rows = [row_bytes(legacy, row["ecosystem"], row["package"], row["version"],
-                          row.get("deployment_id")) for row in value[items]]
+                          row["deployment_id"]) for row in value["upgrades"]]
         return shell.replace(b"[]", b"[" + b",".join(rows) + b"]", 1)
     if legacy:
         for kind in ("release", "advisory"):
@@ -95,6 +108,13 @@ def parse_entry(record):
     if operation not in ("exploited", "scans", "changes"):
         require(resource is None)
     command = validate(operation, body, generation)
+    # A successful scan must echo the complete sorted request inventory.
+    # Check that part here, leaving the ordered replay to check the status
+    # and all fields dependent on previous writes.
+    if operation == "scans" and status == b"200":
+        inventory = b'"packages":' + inventory_bytes(command["versions"], generation == 1)
+        require(inventory in answer)
+        answer = answer.replace(inventory, b'"packages":[]', 1)
     # Only compact commands and answer fingerprints need to cross the process
     # boundary. The original bytes remain in the ordered compressed records.
     return generation, actor, operation, resource, key, command, status, hashlib.sha256(answer).digest()
@@ -109,19 +129,19 @@ def parse_batch(batch):
 
 def entries(records):
     # For large transfers pipeline independent decoding on the second CPU.
-    # Keep at most two batches in flight. State checks and all mutations
-    # stay on the caller in the exact order of the journal.
+    # Keep a short queue to absorb bursts of plan evaluation on the caller.
+    # State checks and mutations stay in the exact order of the journal.
     if len(records) < 4096:
         yield from map(parse_entry, records)
         return
     with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn")) as pool:
-        pending = None
+        pending = deque()
         for offset in range(0, len(records), 256):
-            future = pool.submit(parse_batch, records[offset:offset + 256])
-            if pending is not None:
-                yield from pending.result()
-            pending = future
-        yield from pending.result()
+            pending.append(pool.submit(parse_batch, records[offset:offset + 256]))
+            if len(pending) == 8:
+                yield from pending.popleft().result()
+        for future in pending:
+            yield from future.result()
 
 
 class History:
@@ -141,9 +161,11 @@ class History:
     def export(self):
         # Entries are already base64; joining does not require another JSON
         # serialization pass over the entire history.
-        records = b",".join(b'"' + record + b'"' for record in self.records)
-        return (b'{"format":"' + FORMAT.encode() + b'","sha256":"' +
-                self.checksum.hexdigest().encode() + b'","records":[' + records + b']}')
+        header = (b'{"format":"' + FORMAT.encode() + b'","sha256":"' +
+                  self.checksum.hexdigest().encode() + b'","records":[')
+        if not self.records:
+            return header + b']}'
+        return b"".join((header, b'"', b'","'.join(self.records), b'"]}'))
 
     def decide(self, actor, operation, resource, body):
         try:
@@ -211,7 +233,11 @@ class History:
             # type coercions, duplicate fields and alternate status spellings.
             actual, result = history.decide(actor, operation, resource, command)
             require(status == str(actual).encode())
-            require(fingerprint == hashlib.sha256(response_bytes(result, generation)).digest())
+            if operation == "scans" and actual == 200:
+                answer = deployment_shell(result["deployment"])
+            else:
+                answer = response_bytes(result, generation)
+            require(fingerprint == hashlib.sha256(answer).digest())
             history.retries[identity] = records[index]
             history.append(records[index])
         return history

@@ -1,5 +1,6 @@
 """HTTP front end. The service lock covers authentication through commit."""
 
+import gc
 import os
 import threading
 import traceback
@@ -165,6 +166,9 @@ class Server(ThreadingHTTPServer):
 
 
 if __name__ == "__main__":
+    # Most allocations are short-lived JSON objects or immutable inventory
+    # history. Amortize cyclic collection over batches of writes and replay.
+    gc.set_threshold(100_000, 30, 10)
     service = Service(os.environ.get("EXPOSURE_DB", "exposure.sqlite3"))
     with Server(("0.0.0.0", int(os.environ.get("PORT", 8080))), Handler) as server:
         server.service = service
