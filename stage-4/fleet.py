@@ -385,6 +385,8 @@ class Fleet:
             dep.accept(aid, day, body["until"])
             result = 201, {"acceptance": {"deployment_id": did, "advisory_id": aid,
                                           "from": day, "until": body["until"]}}
+        elif operation == "plans":
+            result = self.post_plans(body, generation)
         elif operation == "freezes":
             dep = self.deployment(body["deployment_id"], actor[1])
             dep.freeze(body["from"], body["until"])
@@ -503,13 +505,14 @@ class Fleet:
         dep.save(day, day)
         return 200, {"deployment": dep}
 
-    def post_plans(self, _, body):
+    def post_plans(self, body, generation):
         day = body["day"]
         conflict(day in self.plans, "already_planned")
         # No requirements were possible in earlier journals. Keep the
         # original fast path and its deterministic historical plan order.
-        select = joint_upgrades if self.related else upgrades
-        plan = {**body, "upgrades": select(self, day, body["slots"])}
+        choices = (joint_upgrades(self, day, body["slots"], generation) if self.related
+                   else upgrades(self, day, body["slots"]))
+        plan = {**body, "upgrades": choices}
         self.plans.add(day)  # the journal retains the complete original plan
         return 201, {"plan": plan}
 

@@ -248,40 +248,58 @@ class Search:
         return None
 
 
-def clean_sweep(fleet, eligible, slots):
+def clean_sweep(fleet, eligible, slots, skip_impossible):
     """Try closing every eligible exposure without opening another one.
 
     A fleet can share one clean target per affected package when the newest
     installable releases are compatible. Otherwise use the full search.
     """
     targets = {}
+    paid = set()
     output = []
     for did, (dep, objectives) in eligible.items():
         final = {}
-        for name, text in dep.versions.items():
-            current = version_key(name[0], text)
+        for name in dep.versions:
             if name not in objectives:
-                final[name] = current
                 continue
-            if name[0] == "plain" or name not in targets:
-                slots -= 1
-                if slots < 0:
-                    return None
+            package = fleet.catalog[name]
             if name not in targets:
-                package = fleet.catalog[name]
                 target = max(package.releases.keys() - package.yanked, default=None)
                 if target is None or any(a.affects(target) for a in package.notices.values()):
                     return None
-                targets[name] = target, package.releases[target]
-            target, version = targets[name]
-            if target <= current:
+                targets[name] = target, package.releases[target], package.requires.get(target, {})
+            target, version, needs = targets[name]
+            if target <= version_key(name[0], dep.versions[name]):
                 return None
+            if needs and not needs.keys() <= dep.versions.keys():
+                # Missing dependencies cannot be installed on this deployment.
+                # Skip only if every newer option is independently impossible.
+                if not skip_impossible:
+                    return None
+                current = version_key(name[0], dep.versions[name])
+                if any(key > current and key not in package.yanked
+                       and package.requires.get(key, {}).keys() <= dep.versions.keys()
+                       for key in package.releases):
+                    return None
+                continue
+            if name[0] == "plain" or name not in paid:
+                slots -= 1
+                if slots < 0:
+                    return None
+                paid.add(name)
             final[name] = target
             output.append(record(did, name, version))
-        for name, version in final.items():
-            for peer, (lo, hi) in fleet.catalog[name].requires.get(version, {}).items():
-                if name in objectives or peer in objectives:
-                    if peer not in final or not lo <= final[peer] < hi:
+        for name, text in dep.versions.items():
+            package = fleet.catalog[name]
+            if not package.requires:
+                continue
+            value = final[name] if name in final else version_key(name[0], text)
+            for peer, (lo, hi) in package.requires.get(value, {}).items():
+                if name in final or peer in final:
+                    if peer not in dep.versions:
+                        return None
+                    other = final[peer] if peer in final else version_key(peer[0], dep.versions[peer])
+                    if not lo <= other < hi:
                         return None
     return output
 
@@ -308,12 +326,15 @@ def build_catalog(packages):
     return catalog
 
 
-def joint_upgrades(fleet, day, slots):
+def joint_upgrades(fleet, day, slots, generation=4):
     if not slots:
         return []
-    eligible = {did: (dep, goals(fleet, dep, day)) for did, dep in fleet.deployments.items()
-                if dep.openings and day % 7 in dep.config["windows"] and not dep.frozen(day)}
-    complete = clean_sweep(fleet, eligible, slots)
+    eligible = {}
+    for did, dep in fleet.deployments.items():
+        if dep.openings and day % 7 in dep.config["windows"] and not dep.frozen(day):
+            objectives = goals(fleet, dep, day) if dep.acceptances else dep.openings
+            eligible[did] = dep, objectives
+    complete = clean_sweep(fleet, eligible, slots, generation >= 4)
     if complete is not None:
         return complete
     if fleet.domains is None:
@@ -327,6 +348,9 @@ def joint_upgrades(fleet, day, slots):
     groups = {}
     clean = {}
     for did, (dep, objectives) in eligible.items():
+        if objectives is dep.openings:
+            objectives = goals(fleet, dep, day)
+            eligible[did] = dep, objectives
         search = searches[did] = Search(dep, catalog, paid)
         days = horizon(dep, day)
         for name, group in objectives.items():
