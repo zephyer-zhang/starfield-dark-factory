@@ -130,7 +130,13 @@ def validate_range(eco, interval):
     require(lo < hi)
 
 
-def validate(operation, body, generation=3):
+def validate_ranges(eco, ranges):
+    require(isinstance(ranges, list) and 1 <= len(ranges) <= 10)
+    for interval in ranges:
+        validate_range(eco, interval)
+
+
+def validate(operation, body, generation=4, advisory_eco=None):
     """Return the validated command, leaving the original wire body intact."""
     legacy = generation == 1
     require(isinstance(body, dict))
@@ -144,7 +150,7 @@ def validate(operation, body, generation=3):
             checked(body["team_id"], ID)
         token(body["token"])
     elif operation in ("releases", "yanks"):
-        if generation == 3 and operation == "releases" and "requires" in body:
+        if generation >= 3 and operation == "releases" and "requires" in body:
             eco = package_fields(body, legacy, "day", "version", "requires")
             requirements = body["requires"]
             require(isinstance(requirements, list) and len(requirements) <= 10)
@@ -166,12 +172,27 @@ def validate(operation, body, generation=3):
         checked(body["package"], PACKAGE)
         integer(body["severity"], 0, 100)
         integer(body["likelihood"], 0, 1000)
-        ranges = body["ranges"]
-        require(isinstance(ranges, list) and 1 <= len(ranges) <= 10)
-        for interval in ranges:
-            validate_range(eco, interval)
-    elif operation == "exploited":
+        validate_ranges(eco, body["ranges"])
+    elif generation >= 4 and operation == "amendments":
+        require(2 <= len(body) and body.keys() <= {"day", "ranges", "severity"})
+        if "severity" in body:
+            integer(body["severity"], 0, 100)
+        # Batch decoding defers ecosystem-dependent checks to ordered replay.
+        if "ranges" in body and advisory_eco is not None:
+            validate_ranges(advisory_eco, body["ranges"])
+    elif generation >= 4 and operation == "withdrawal":
         fields(body, "day")
+    elif operation == "exploited":
+        if generation >= 4 and "since" in body:
+            fields(body, "day", "since")
+            integer(body["since"], 0, body["day"])
+        else:
+            fields(body, "day")
+    elif generation >= 4 and operation == "acceptances":
+        fields(body, "day", "deployment_id", "advisory_id", "until")
+        checked(body["deployment_id"], ID)
+        checked(body["advisory_id"], ID)
+        integer(body["until"], body["day"])
     elif operation == "scans":
         fields(body, "day", "packages")
         require(isinstance(body["packages"], list))
@@ -209,21 +230,32 @@ def validate(operation, body, generation=3):
     return body
 
 
-def as_of(params, fleet):
-    if "as_of" not in params:
-        return fleet.day
-    values = params["as_of"]
+def query_day(values, lower, upper):
     require(len(values) == 1)
     checked(values[0], re.compile("[0-9]+"))
     digits = values[0].lstrip("0") or "0"
-    require(len(digits) <= len(str(fleet.day)))
+    require(len(digits) <= len(str(upper)))
     day = int(digits)
-    require(fleet.floor <= day <= fleet.day)
+    require(lower <= day <= upper)
     return day
 
 
+def as_of(params, fleet):
+    if "as_of" not in params:
+        return fleet.day
+    return query_day(params["as_of"], fleet.floor, fleet.day)
+
+
+def read_days(params, fleet):
+    day = as_of(params, fleet)
+    if "known" not in params:
+        return day, fleet.day
+    require("as_of" in params)
+    return day, query_day(params["known"], max(day, fleet.knowledge_floor), fleet.day)
+
+
 def exposure_query(params):
-    require(all(len(vals) == 1 for key, vals in params.items() if key != "as_of"))
+    require(all(len(vals) == 1 for key, vals in params.items() if key not in ("as_of", "known")))
     dep = params.get("deployment_id", [None])[0]
     limit = params.get("limit", ["100"])[0]
     checked(limit, re.compile("[0-9]+"))

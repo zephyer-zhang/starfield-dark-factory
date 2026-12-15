@@ -1,7 +1,8 @@
 """The current fleet, with exposure openings retained across vulnerable scans."""
 
 from dataclasses import dataclass, field
-from bisect import bisect_right
+from bisect import bisect_right, insort_right
+from heapq import merge
 from operator import itemgetter
 from functools import lru_cache
 
@@ -17,12 +18,13 @@ def conflict(condition, code):
 
 
 @dataclass
-class Advisory:
+class Revision:
     record: dict
 
     def __post_init__(self):
         self.package = package_id(self.record)
-        self.ranges = [bounds(self.package[0], interval) for interval in self.record["ranges"]]
+        ranges = self.record["ranges"] if self.record["withdrawn_day"] is None else ()
+        self.ranges = [bounds(self.package[0], interval) for interval in ranges]
         severity = self.record["severity"]
         self.grace = 7 if severity >= 90 else 30 if severity >= 70 else 90 if severity >= 40 else 180
 
@@ -38,11 +40,50 @@ class Advisory:
         return self.record["severity"] * (10 if self.exploited else 1)
 
 
+@dataclass
+class Advisory:
+    """Coverage and severity follow event time. Discovery follows receipt time."""
+    revisions: list = field(default_factory=list)
+    discovered: int | None = None
+
+    def revise(self, moment, record):
+        self.current = Revision(record)
+        self.revisions.append((moment, self.current))
+
+    @property
+    def record(self):
+        return self.current.record
+
+    @property
+    def package(self):
+        return self.current.package
+
+    @property
+    def weight(self):
+        return self.current.weight
+
+    @property
+    def ranges(self):
+        return self.current.ranges
+
+    def affects(self, value):
+        return self.current.affects(value)
+
+    def at(self, moment):
+        if moment >= self.revisions[-1][0]:
+            return self.current
+        index = bisect_right(self.revisions, moment, key=itemgetter(0))
+        return self.revisions[index - 1][1] if index else None
+
+    def flagged(self, day, known):
+        return (self.discovered is not None and self.discovered <= known
+                and self.record["exploited_day"] <= day)
+
+
 @dataclass(eq=False)
 class Profile:
     """Ordered advisory ids shared by versions with identical exposure sets."""
     ids: tuple
-    grace: tuple
     projections: dict = field(default_factory=dict)
     day: int | None = None
     fresh: tuple = ()
@@ -51,13 +92,12 @@ class Profile:
         if previous and previous[0] is self:
             return previous
         if self.day != day:
-            self.fresh = tuple(day + grace for grace in self.grace)
+            self.fresh = (day,) * len(self.ids)
             self.day = day
         if not previous:
             return self, self.fresh
 
-        # Project retained deadlines from the old profile. New exposures
-        # select their deadlines from today's fresh dates instead.
+        # Keep the opening of each continuing exposure, even across amendments.
         prior, dates = previous
         select = self.projections.get(prior)
         if select is None:
@@ -86,16 +126,34 @@ class Package:
     profiles: dict = field(default_factory=dict)
     targets: Targets | None = None
 
-    def match(self, text):
+    changes: list = field(default_factory=list)
+    historical: dict = field(default_factory=dict)
+
+    def match(self, text, moment=None):
+        if moment is None or not self.changes or moment >= self.changes[-1]:
+            if text in self.matches:
+                return self.matches[text]
+            cache, key, revision = self.matches, text, None
+        else:
+            revision = bisect_right(self.changes, moment)
+            cache, key = self.historical, (revision, text)
+            if key in cache:
+                return cache[key]
         value = version_key(self.ecosystem, text)
         conflict(value not in self.releases, "unknown_release")
-        ids = tuple(aid for aid, adv in self.notices.items() if adv.affects(value))
+        if revision is None:
+            ids = tuple(aid for aid, adv in self.notices.items() if adv.current.affects(value))
+        else:
+            ids = tuple(aid for aid, adv in self.notices.items()
+                        if (past := adv.at(moment)) and past.affects(value))
         if ids not in self.profiles:
-            self.profiles[ids] = Profile(ids, tuple(self.notices[aid].grace for aid in ids))
-        if len(self.matches) >= 4096:
-            self.matches.clear()
-        self.matches[text] = self.profiles[ids]
-        return self.matches[text]
+            if len(self.profiles) >= 4096:
+                self.profiles.clear()
+            self.profiles[ids] = Profile(ids)
+        if len(cache) >= 4096:
+            cache.clear()
+        cache[key] = self.profiles[ids]
+        return cache[key]
 
 
 @dataclass(slots=True)
@@ -106,10 +164,10 @@ class Inventory:
     last_scan: int | None = None
     openings: dict = field(default_factory=dict)
 
-    def deadlines(self, ecosystem=None):
-        return {aid: due for name, (profile, dates) in self.openings.items()
+    def opened(self, ecosystem=None):
+        return {aid: opened for name, (profile, dates) in self.openings.items()
                 if ecosystem is None or ecosystem == name[0]
-                for aid, due in zip(profile.ids, dates)}
+                for aid, opened in zip(profile.ids, dates)}
 
     def record(self):
         packages = [package_row(name, self.versions[name]) for name in sorted(self.versions)]
@@ -140,22 +198,59 @@ class Inventory:
 class Deployment(Inventory):
     freezes: list = field(default_factory=list)
     timeline: list = field(default_factory=list)
+    recent: list = field(default_factory=list)
+    acceptances: dict = field(default_factory=dict)
 
     def __post_init__(self):
-        self.save(0)
+        self.save(0, 0)
 
-    def save(self, day):
+    def save(self, day, receipt):
+        # Store only the final snapshot for a given effective and receipt day.
         state = Inventory(self.config, self.versions, self.last_scan, self.openings)
-        if self.timeline and self.timeline[-1][0] == day:
-            self.timeline[-1] = day, state
+        pos = bisect_right(self.timeline, day, key=itemgetter(0))
+        if not pos or self.timeline[pos - 1][0] != day:
+            self.timeline.insert(pos, (day, [(receipt, state)]))
+            return
+        revisions = self.timeline[pos - 1][1]
+        if revisions[-1][0] == receipt:
+            revisions[-1] = receipt, state
         else:
-            self.timeline.append((day, state))
+            revisions.append((receipt, state))
 
-    def at(self, day):
-        if day >= self.timeline[-1][0]:
-            return self
-        index = bisect_right(self.timeline, day, key=itemgetter(0))
-        return self.timeline[index - 1][1]
+    def at(self, day, known=None):
+        pos = bisect_right(self.timeline, day, key=itemgetter(0))
+        while pos:
+            pos -= 1
+            revisions = self.timeline[pos][1]
+            if known is None or known >= revisions[-1][0]:
+                return revisions[-1][1]
+            index = bisect_right(revisions, known, key=itemgetter(0))
+            if index:
+                return revisions[index - 1][1]
+        raise AssertionError("missing reset snapshot")
+
+    def remember(self, moment, versions, config, receipt):
+        # A future insertion is always after the end of receipt - 14.
+        first = bisect_right(self.recent, (receipt - 14, float("inf")), key=itemgetter(0))
+        if first:
+            del self.recent[:first]
+        if moment[0] > receipt - 14:
+            insort_right(self.recent, (moment, versions, config))
+
+    def accept(self, aid, day, until):
+        history = self.acceptances.setdefault(aid, [])
+        # Endpoints are monotonic because a shorter overlapping interval
+        # cannot affect the maximum on any day.
+        if not history or until > history[-1][1]:
+            history.append((day, until))
+
+    def accepted_until(self, aid, day):
+        history = self.acceptances.get(aid)
+        if history:
+            index = bisect_right(history, day, key=itemgetter(0))
+            if index and history[index - 1][1] >= day:
+                return history[index - 1][1]
+        return None
 
     def freeze(self, start, end):
         # Keep disjoint inclusive intervals. Calendar cost never depends on
@@ -175,25 +270,68 @@ class Deployment(Inventory):
         i = bisect_right(self.freezes, day, key=itemgetter(0))
         return i > 0 and day <= self.freezes[i - 1][1]
 
-    def scan(self, day, versions, catalog):
+    def scan(self, day, versions, catalog, moment=None):
         next_openings = {}
         for name, version in versions.items():
             package = catalog.get(name)
             if package is None:
                 raise Refusal(409, "unknown_release")
-            profile = package.matches.get(version) or package.match(version)
+            profile = (package.matches.get(version) if moment is None else None)
+            if profile is None:
+                profile = package.match(version, moment)
             if profile.ids:
                 next_openings[name] = profile.transition(self.openings.get(name), day)
         self.openings = next_openings
         self.versions = versions
         self.last_scan = day
 
+    def refresh(self, name, package, moment):
+        if name not in self.versions:
+            return False
+        profile = package.match(self.versions[name], moment)
+        previous = self.openings.get(name)
+        if profile.ids == (previous[0].ids if previous else ()):
+            return False
+        self.openings = self.openings.copy()
+        if profile.ids:
+            self.openings[name] = profile.transition(previous, moment[0])
+        else:
+            del self.openings[name]
+        return True
+
+    def correct(self, moment, versions, fleet):
+        day = moment[0]
+        before = self.at(day)
+        # Validate before replacing any live state.
+        for name, text in versions.items():
+            package = fleet.catalog.get(name)
+            conflict(package is None or version_key(name[0], text) not in package.releases,
+                     "unknown_release")
+        self.config, self.openings = before.config, before.openings
+        self.scan(day, versions, fleet.catalog, moment)
+        self.save(day, fleet.day)
+        # Later scans supersede the inventory but can inherit shifted openings.
+        # Replay all intervening coverage events, including intra-day closes.
+        offset = bisect_right(self.recent, moment, key=itemgetter(0))
+        start = bisect_right(fleet.coverage, moment, key=itemgetter(0))
+        for stamp, data, config in merge(self.recent[offset:], fleet.coverage[start:]):
+            if config is not None:
+                self.config = config
+            elif isinstance(data, dict):
+                self.scan(stamp[0], data, fleet.catalog, stamp)
+            else:
+                # Even a no-op can supersede a previously visible snapshot.
+                self.refresh(data, fleet.catalog[data], stamp)
+            self.save(stamp[0], fleet.day)
+
 
 class Fleet:
     def __init__(self, seed=None):
         self.day = 0
         self.floor = 0
-        self.retain_history = True
+        self.knowledge_floor = 0
+        self.sequence = 0
+        self.coverage = []
         self.tokens = {}
         self.used = set()
         self.deployments = {}
@@ -228,23 +366,36 @@ class Fleet:
     def check_path(self, operation, resource, team=None):
         if operation in ("deployment", "scans", "changes"):
             self.deployment(resource, team)
-        if operation in ("advisory", "exploited"):
+        if operation in ("advisory", "exploited", "amendments", "withdrawal"):
             found(resource in self.advisories)
 
-    def execute(self, actor, operation, resource, body):
+    def execute(self, actor, operation, resource, body, generation=4):
         day = body["day"]
-        conflict(day < self.day, "stale_time")
+        earliest = self.day
+        if operation == "scans" and generation >= 4:
+            earliest = max(self.knowledge_floor, self.day - 14)
+        conflict(day < earliest, "stale_time")
+        if operation in ("exploited", "amendments", "withdrawal"):
+            conflict(self.advisories[resource].record["withdrawn_day"] is not None, "withdrawn")
         # Each operation makes all its state checks before changing the fleet.
-        if operation == "freezes":
+        if operation == "acceptances":
+            did, aid = body["deployment_id"], body["advisory_id"]
+            dep = self.deployment(did, actor[1])
+            conflict(aid not in dep.opened(), "not_exposed")
+            dep.accept(aid, day, body["until"])
+            result = 201, {"acceptance": {"deployment_id": did, "advisory_id": aid,
+                                          "from": day, "until": body["until"]}}
+        elif operation == "freezes":
             dep = self.deployment(body["deployment_id"], actor[1])
             dep.freeze(body["from"], body["until"])
             result = 201, {"freeze": body}
         else:
             result = getattr(self, "post_" + operation)(resource, body)
-        self.day = day
-        if operation in ("releases", "advisories", "exploited", "yanks"):
+        self.sequence += 1
+        self.day = max(day, self.day)
+        if operation in ("releases", "advisories", "amendments", "withdrawal", "exploited", "yanks"):
             self.domains = None
-        self.summaries.pop(day, None)
+        self.summaries.clear()
         return result
 
     def post_tokens(self, _, body):
@@ -286,39 +437,59 @@ class Fleet:
         conflict(aid in self.advisories, "already_exists")
         record = {**body, "ecosystem": name[0]}
         record["published_day"] = record.pop("day")
-        record["exploited_day"] = None
-        adv = Advisory(record)
-        self.advisories[aid] = adv
+        record.update(exploited_day=None, amended_day=None, withdrawn_day=None)
+        adv = self.advisories[aid] = Advisory()
         package = self.catalog.setdefault(name, Package(name[0]))
         package.notices[aid] = adv
+        self.revise(adv, record, body["day"])
+        return 201, {"advisory": record}
+
+    def revise(self, adv, record, day):
+        moment = day, self.sequence
+        adv.revise(moment, record)
+        name = adv.package
+        package = self.catalog[name]
         package.targets = None
         package.matches.clear()
-        for profile in package.profiles.values():
-            profile.projections.clear()
-        package.profiles.clear()
+        package.changes.append(moment)
+        self.coverage.append((moment, name, None))
         for dep in self.deployments.values():
-            if name in dep.versions:
-                text = dep.versions[name]
-                if adv.affects(version_key(name[0], text)):
-                    profile = package.matches.get(text) or package.match(text)
-                    dep.openings = dep.openings.copy()
-                    dep.openings[name] = profile.transition(dep.openings.get(name), body["day"])
-                    if self.retain_history:
-                        dep.save(body["day"])
-        return 201, {"advisory": record}
+            if dep.refresh(name, package, moment):
+                dep.save(day, day)
+
+    def post_amendments(self, aid, body):
+        adv = self.advisories[aid]
+        updates = {k: value for k, value in body.items() if k != "day"}
+        record = {**adv.record, **updates, "amended_day": body["day"]}
+        self.revise(adv, record, body["day"])
+        return 200, {"advisory": record}
+
+    def post_withdrawal(self, aid, body):
+        adv = self.advisories[aid]
+        record = {**adv.record, "withdrawn_day": body["day"]}
+        self.revise(adv, record, body["day"])
+        return 200, {"advisory": record}
 
     def post_exploited(self, aid, body):
         adv = self.advisories[aid]
-        conflict(adv.exploited, "already_exploited")
-        adv.record["exploited_day"] = body["day"]
+        conflict(adv.discovered is not None, "already_exploited")
+        since = body.get("since", body["day"])
+        conflict(since < adv.record["published_day"], "before_publication")
+        adv.discovered = body["day"]
+        adv.record["exploited_day"] = since
         self.catalog[adv.package].targets = None
         return 200, {"advisory": adv.record}
 
     def post_scans(self, did, body):
         dep = self.deployments[did]
-        dep.scan(body["day"], body["versions"], self.catalog)
-        if self.retain_history:
-            dep.save(body["day"])
+        day, versions = body["day"], body["versions"]
+        moment = day, self.sequence
+        if day < self.day:
+            dep.correct(moment, versions, self)
+        else:
+            dep.scan(day, versions, self.catalog)
+            dep.save(day, day)
+        dep.remember(moment, versions, None, max(day, self.day))
         return 200, {"deployment": dep}
 
     def post_changes(self, did, body):
@@ -327,8 +498,9 @@ class Fleet:
         for key in ("criticality", "windows"):
             if key in body:
                 dep.config[key] = body[key]
-        if self.retain_history:
-            dep.save(body["day"])
+        day = body["day"]
+        dep.remember((day, self.sequence), None, dep.config, day)
+        dep.save(day, day)
         return 200, {"deployment": dep}
 
     def post_plans(self, _, body):
@@ -341,16 +513,17 @@ class Fleet:
         self.plans.add(day)  # the journal retains the complete original plan
         return 201, {"plan": plan}
 
-    def exposures(self, team, did, limit, cursor, ecosystem, day=None):
-        day = self.day if day is None else day
+    def exposures(self, team, did, limit, cursor, ecosystem, day, known):
+        moment = day, self.sequence
         if did is not None:
             self.deployment(did, team)
         rows = []
         for key in [did] if did is not None else sorted(self.deployments):
-            dep = self.deployments[key].at(day)
+            deployment = self.deployments[key]
+            dep = deployment.at(day, known)
             if key < cursor[0] or (team is not None and dep.config["team_id"] != team):
                 continue
-            dates = dep.deadlines(ecosystem)
+            dates = dep.opened(ecosystem)
             paths = None
             for aid in sorted(dates):
                 if (key, aid) <= cursor:
@@ -359,42 +532,46 @@ class Fleet:
                 eco, pkg = adv.package
                 if len(rows) == limit:
                     return {"exposures": rows, "has_more": True}
-                deadline = dates[aid]
-                opened = deadline - adv.grace
+                opened = dates[aid]
+                deadline = opened + adv.at(moment).grace
+                until = deployment.accepted_until(aid, day)
                 if paths is None:
                     paths = dep.via(self.catalog)
-                flagged = adv.record["exploited_day"]
                 rows.append({"deployment_id": key, "advisory_id": aid, "package": pkg,
                              "ecosystem": eco, "version": dep.versions[adv.package],
                              "via": paths[adv.package], "opened_day": opened,
-                             "fix_by": deadline, "exploited": flagged is not None and flagged <= day,
-                             "overdue": day > deadline})
+                             "fix_by": deadline, "exploited": adv.flagged(day, known),
+                             "accepted_until": until, "overdue": until is None and day > deadline})
         return {"exposures": rows, "has_more": False}
 
-    def summary(self, day=None):
-        day = self.day if day is None else day
-        if day in self.summaries:
-            return self.summaries[day]
+    def summary(self, day, known):
+        key = day, known
+        if key in self.summaries:
+            return self.summaries[key]
         weights = {}
         for aid, advisory in self.advisories.items():
-            flagged = advisory.record["exploited_day"]
-            active = flagged is not None and flagged <= day
-            weights[aid] = active, advisory.record["severity"] * (10 if active else 1)
+            revision = advisory.at((day, self.sequence))
+            if revision is not None:
+                active = advisory.flagged(day, known)
+                weight = revision.record["severity"] * (10 if active else 1)
+                weights[aid] = active, weight, day - revision.grace
         count = overdue = exploited = risk = 0
         for deployment in self.deployments.values():
-            state = deployment.at(day)
+            state = deployment.at(day, known)
             score = 0
             for profile, dates in state.openings.values():
                 count += len(dates)
-                for aid, due in zip(profile.ids, dates):
-                    active, weight = weights[aid]
-                    late = day > due
-                    overdue += late
+                for aid, opened in zip(profile.ids, dates):
+                    active, weight, threshold = weights[aid]
                     exploited += active
+                    if deployment.acceptances and deployment.accepted_until(aid, day) is not None:
+                        continue
+                    late = opened < threshold
+                    overdue += late
                     score += weight * (5 if late else 1)
             risk += score * state.config["criticality"]
         if len(self.summaries) >= 256:
             self.summaries.clear()
-        self.summaries[day] = {"day": day, "open_exposures": count, "overdue": overdue,
+        self.summaries[key] = {"day": day, "open_exposures": count, "overdue": overdue,
                                "exploited_open": exploited, "risk": risk}
-        return self.summaries[day]
+        return self.summaries[key]

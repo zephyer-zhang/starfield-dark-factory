@@ -8,7 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote
 
-from contract import Refusal, as_of, decode, encode, exposure_query, require
+from contract import Refusal, as_of, decode, encode, exposure_query, read_days, require
 from journal import Store, WRITERS
 
 DASHBOARD = Path(__file__).with_name("dashboard.html").read_bytes()
@@ -17,11 +17,13 @@ DASHBOARD = Path(__file__).with_name("dashboard.html").read_bytes()
 def route(method, path):
     parts = path.split("/")
     if method == "POST":
-        if path in ("/tokens", "/releases", "/advisories", "/plans", "/yanks", "/freezes"):
+        if path in ("/tokens", "/releases", "/advisories", "/plans", "/yanks", "/freezes",
+                    "/acceptances"):
             return parts[1], None
         if len(parts) == 4 and parts[2]:
             if ((parts[1] == "deployments" and parts[3] in ("changes", "scans"))
-                    or (parts[1] == "advisories" and parts[3] == "exploited")):
+                    or (parts[1] == "advisories" and parts[3] in
+                        ("exploited", "amendments", "withdrawal"))):
                 return parts[3], parts[2]
     elif method == "GET":
         if path in ("/exposures", "/summary"):
@@ -86,10 +88,10 @@ class Service:
             elif operation == "advisory":
                 result = {"advisory": fleet.advisories[resource].record}
             elif operation == "summary":
-                result = fleet.summary(as_of(params, fleet))
+                result = fleet.summary(*read_days(params, fleet))
             else:
                 page = exposure_query(params)
-                result = fleet.exposures(team, *page, day=as_of(params, fleet))
+                result = fleet.exposures(team, *page, *read_days(params, fleet))
             return 200, encode(result)
 
 
