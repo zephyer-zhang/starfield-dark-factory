@@ -1,0 +1,15 @@
+{
+  "workspace": "D:\\df2026\\band-work\\result",
+  "sessions": 7,
+  "models": {
+    "gpt-6.3-astra": {
+      "input": 1360698,
+      "cache_write": 0,
+      "cache_read": 101625193,
+      "output": 262641,
+      "first": "2026-12-14T17:02:26.256Z",
+      "last": "2026-12-15T08:50:36.536Z",
+      "sessions": 7
+    }
+  }
+}
