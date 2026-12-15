@@ -3,7 +3,7 @@
 from bisect import bisect_left
 from itertools import accumulate
 
-from policy import Targets, horizon, record
+from policy import Targets, goals, horizon, record
 from versions import version_key
 
 
@@ -21,6 +21,7 @@ class Domain:
         self.link_cache = {}
         self.component = None
         self.closing = {}
+        self.bits = {aid: 1 << i for i, aid in enumerate(package.notices)}
         self.clean = (len(self.keys) - 1 in self.ranking.installable and
                       not self.ranking.affected[-1])
         self.weights = {}
@@ -28,13 +29,16 @@ class Domain:
         costs = list(accumulate(self.ranking.base))
         self.preference = sorted(self.ranking.installable, key=lambda i: (costs[i], -i))
 
-    def closing_mask(self, current):
-        if current not in self.closing:
-            active = self.ranking.affected[current]
-            self.closing[current] = sum(
+    def closing_mask(self, current, goals):
+        active = self.ranking.affected[current]
+        for aid in goals.ignored:
+            active &= ~self.bits[aid]
+        key = current, active
+        if key not in self.closing:
+            self.closing[key] = sum(
                 1 << i for i in self.preference
                 if i > current and active & ~self.ranking.affected[i])
-        return self.closing[current]
+        return self.closing[key]
 
     def connect(self, name, package, domains):
         for key, edges in package.requires.items():
@@ -122,11 +126,11 @@ class Search:
                     if subset & (1 << i):
                         yield i
 
-    def extend(self, name, remaining):
+    def extend(self, name, remaining, goals):
         if name in self.fixed:
             return None
         self.prepare(name)
-        choices = self.possible[name] & self.catalog[name].closing_mask(self.current[name])
+        choices = self.possible[name] & self.catalog[name].closing_mask(self.current[name], goals)
         if not choices:
             return None
         domains = self.possible.copy()
@@ -252,11 +256,11 @@ def clean_sweep(fleet, eligible, slots):
     """
     targets = {}
     output = []
-    for did, dep in eligible.items():
+    for did, (dep, objectives) in eligible.items():
         final = {}
         for name, text in dep.versions.items():
             current = version_key(name[0], text)
-            if name not in dep.openings:
+            if name not in objectives:
                 final[name] = current
                 continue
             if name[0] == "plain" or name not in targets:
@@ -276,7 +280,7 @@ def clean_sweep(fleet, eligible, slots):
             output.append(record(did, name, version))
         for name, version in final.items():
             for peer, (lo, hi) in fleet.catalog[name].requires.get(version, {}).items():
-                if name in dep.openings or peer in dep.openings:
+                if name in objectives or peer in objectives:
                     if peer not in final or not lo <= final[peer] < hi:
                         return None
     return output
@@ -307,7 +311,7 @@ def build_catalog(packages):
 def joint_upgrades(fleet, day, slots):
     if not slots:
         return []
-    eligible = {did: dep for did, dep in fleet.deployments.items()
+    eligible = {did: (dep, goals(fleet, dep, day)) for did, dep in fleet.deployments.items()
                 if dep.openings and day % 7 in dep.config["windows"] and not dep.frozen(day)}
     complete = clean_sweep(fleet, eligible, slots)
     if complete is not None:
@@ -322,10 +326,10 @@ def joint_upgrades(fleet, day, slots):
     searches = {}
     groups = {}
     clean = {}
-    for did, dep in eligible.items():
+    for did, (dep, objectives) in eligible.items():
         search = searches[did] = Search(dep, catalog, paid)
         days = horizon(dep, day)
-        for name, group in dep.openings.items():
+        for name, group in objectives.items():
             domain = catalog[name]
             if domain.clean and name[0] != "plain":
                 # With a clean newest release the best unconstrained target
@@ -360,7 +364,8 @@ def joint_upgrades(fleet, day, slots):
         for gain, _, did in sorted(groups[name, index, owner], reverse=True):
             if not remaining and (gain < 0 or name not in paid):
                 continue
-            result = searches[did].extend(name, remaining)
+            objectives = eligible[did][1]
+            result = searches[did].extend(name, remaining, objectives[name][0])
             if result is None:
                 continue
             changes, remaining = result

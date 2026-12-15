@@ -2,11 +2,45 @@
 
 from bisect import bisect_left
 from functools import lru_cache
+from typing import NamedTuple
 from heapq import heapify, heappop, heappush
 from itertools import accumulate
 from operator import xor
 
 from versions import version_key
+
+
+class Goals(NamedTuple):
+    ids: tuple
+    ignored: tuple
+
+
+def goals(fleet, dep, day):
+    """Leave accepted advisories off the closure list, even on mixed packages.
+
+    An acceptance can cover a newly exposed target too, so exclude its
+    forecast cost whether or not the running release is vulnerable.
+    """
+    ignored = {}
+    for aid in dep.acceptances:
+        if dep.accepted_until(aid, day) is not None:
+            name = fleet.advisories[aid].package
+            ignored.setdefault(name, []).append(aid)
+    result = {}
+    for name, (profile, opened) in dep.openings.items():
+        exclude = ignored.get(name, ())
+        notices = fleet.catalog[name].notices
+        if exclude:
+            blocked = set(exclude)
+            pairs = [(aid, start) for aid, start in zip(profile.ids, opened) if aid not in blocked]
+            if not pairs:
+                continue
+            ids, opened = zip(*pairs)
+        else:
+            ids = profile.ids
+        dates = tuple(start + notices[aid].current.grace for aid, start in zip(ids, opened))
+        result[name] = Goals(ids, tuple(exclude)), dates
+    return result
 
 
 def spans(values, ranges):
@@ -84,16 +118,16 @@ class Targets:
         last = day + days - 1
         late = tuple([0 if due >= last else days if due < day else last - due
                       for due in deadlines])
-        key = (running, days, late)
+        key = (running, profile, days, late)
         if key not in self.decisions:
             if len(self.decisions) >= 1024:
                 self.decisions.clear()
             active = [(aid, self.notices[aid].weight, extra)
                       for aid, extra in zip(profile.ids, late)]
-            self.decisions[key] = self.options(running, active, days)
+            self.decisions[key] = self.options(running, active, days, profile.ignored)
         return self.decisions[key]
 
-    def options(self, running, active, days):
+    def options(self, running, active, days, ignored):
         if running == len(self.versions) - 1 or not self.installable:
             return ()
         if not self.joint and len(self.installable) == 1:
@@ -106,6 +140,11 @@ class Targets:
         # A retained exposure keeps its own deadline. Add just the overdue
         # surcharge to the interval, and track how many old exposures remain.
         costs = [value * days for value in self.base]
+        for aid in ignored:
+            adjustment = self.notices[aid].weight * days
+            for start, end in self.intervals[aid]:
+                costs[start] -= adjustment
+                costs[end] += adjustment
         counts = [0] * len(costs)
         before = 0
         for aid, weight, late_days in active:
@@ -150,7 +189,7 @@ def candidates(fleet, day, clean):
         if day % 7 not in windows or not dep.openings or dep.frozen(day):
             continue
         days = horizon(dep, day)
-        for name, group in dep.openings.items():
+        for name, group in goals(fleet, dep, day).items():
             targets = by_name.get(name)
             if targets is None:
                 package = fleet.catalog[name]
@@ -166,7 +205,7 @@ def candidates(fleet, day, clean):
             current = by_release.get(release)
             if current is None:
                 current = by_release[release] = targets.start[version_key(name[0], release[1])]
-            key = (targets, current, group[1], days)
+            key = (targets, current, group, days)
             options = decisions.get(key)
             if options is None:
                 options = decisions[key] = targets.choose(current, group, day, days)
