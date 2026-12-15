@@ -8,6 +8,7 @@ from functools import lru_cache
 from contract import Refusal, found, package_id
 from versions import bounds, version_key
 from policy import Targets, upgrades
+from joint import joint_upgrades
 
 
 def conflict(condition, code):
@@ -330,7 +331,10 @@ class Fleet:
     def post_plans(self, _, body):
         day = body["day"]
         conflict(day in self.plans, "already_planned")
-        plan = {**body, "upgrades": upgrades(self, day, body["slots"])}
+        # No requirements were possible in earlier journals. Keep the
+        # original fast path and its deterministic historical plan order.
+        select = joint_upgrades if self.related else upgrades
+        plan = {**body, "upgrades": select(self, day, body["slots"])}
         self.plans.add(day)  # the journal retains the complete original plan
         return 201, {"plan": plan}
 

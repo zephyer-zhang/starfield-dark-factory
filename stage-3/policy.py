@@ -19,10 +19,11 @@ def spans(values, ranges):
 
 
 class Targets:
-    def __init__(self, package):
+    def __init__(self, package, joint=False):
         self.notices = package.notices
         self.decisions = {}
-        values = sorted(package.releases)
+        self.joint = joint
+        values = self.values = sorted(package.releases)
         self.versions = [package.releases[value] for value in values]
         self.shared = package.ecosystem != "plain"
         boundaries = {0}
@@ -39,6 +40,12 @@ class Targets:
                 toggles[end] ^= 1 << bit
                 self.base[start] += adv.weight
                 self.base[end] -= adv.weight
+        if joint:
+            # Incoming constraints may distinguish any two releases, even
+            # with identical advisories and outgoing requirements.
+            self.installable = {i: True for i, value in enumerate(values)
+                                if value not in package.yanked}
+            return
         # Within one interval between advisory boundaries no release can
         # close anything, so all starting versions have the same options.
         self.start = {}
@@ -86,7 +93,7 @@ class Targets:
     def options(self, running, active, days):
         if running == len(self.versions) - 1 or not self.installable:
             return ()
-        if len(self.installable) == 1:
+        if not self.joint and len(self.installable) == 1:
             i, mask = next(iter(self.installable.items()))
             if i <= running:
                 return ()
@@ -115,9 +122,19 @@ class Targets:
             if i > running and remaining < len(active) and i in self.installable:
                 # Prefer closing more, then the newest version on equal gains.
                 choices.append((before - loss, len(active) - remaining, i, version))
+        if self.joint:
+            return sorted(choices, reverse=True)
         if self.shared or not choices:
             return choices
         return (max(choices),)
+
+
+def horizon(dep, day):
+    # Even an indefinite freeze requires at most six checks. No newly
+    # opened exposure can go overdue during this forecast.
+    windows = dep.config["windows"]
+    return next((d for d in range(1, 7)
+                 if (day + d) % 7 in windows and not dep.frozen(day + d)), 7)
 
 
 def candidates(fleet, day, clean):
@@ -129,10 +146,7 @@ def candidates(fleet, day, clean):
         windows = dep.config["windows"]
         if day % 7 not in windows or not dep.openings or dep.frozen(day):
             continue
-        # Forecast up to a week. No new exposure can become overdue in that
-        # interval, and even an indefinite freeze requires at most seven checks.
-        days = next((d for d in range(1, 7)
-                     if (day + d) % 7 in windows and not dep.frozen(day + d)), 7)
+        days = horizon(dep, day)
         for name, group in dep.openings.items():
             targets = by_name.get(name)
             if targets is None:
