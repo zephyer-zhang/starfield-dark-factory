@@ -17,13 +17,16 @@ from fleet import Fleet
 LEGACY_WRITERS = {"tokens": "ops", "releases": "feed", "advisories": "feed",
                   "exploited": "feed", "scans": "scanner", "changes": "ops", "plans": "ops"}
 WRITERS = {operation: (role,) for operation, role in LEGACY_WRITERS.items()}
-WRITERS.update(yanks=("feed",), freezes=("ops", "team"))
+WRITERS.update(yanks=("feed",), freezes=("ops", "team"), amendments=("feed",),
+               withdrawal=("feed",), acceptances=("ops", "team"))
 LEGACY = "exposure-v1"
 PREVIOUS = "exposure-v2"
-FORMAT = "exposure-v3"
+THIRD = "exposure-v3"
+FORMAT = "exposure-v4"
 # This ordered boundary survives SQLite recovery and subsequent transfers.
 # Compute the earliest readable day from replay, never from a supplied date.
 MIGRATION = base64.b64encode(b"end of exposure-v2 history")
+KNOWLEDGE = base64.b64encode(b"end of exposure-v3 history")
 
 
 @lru_cache(maxsize=32768)
@@ -46,9 +49,12 @@ def inventory_bytes(versions, legacy):
     return b"[" + b",".join(rows) + b"]"
 
 
-def response_bytes(result, generation=3):
+def response_bytes(result, generation=4):
     """Serialize repeated inventory and upgrade rows once across the history."""
     legacy = generation == 1
+    if generation < 4 and "advisory" in result:
+        result = {"advisory": {k: v for k, v in result["advisory"].items()
+                               if k not in ("amended_day", "withdrawn_day")}}
     if generation < 3 and "release" in result:
         result = {"release": {k: v for k, v in result["release"].items() if k != "requires"}}
     if "deployment" in result:
@@ -82,8 +88,8 @@ def unpack(record):
 
 
 def parse_entry(record):
-    if record == MIGRATION:
-        return None
+    if record in (MIGRATION, KNOWLEDGE):
+        return record
     parts = unpack(record).split(b"\n")
     generation = len(parts) - 2
     if generation == 1:
@@ -92,7 +98,8 @@ def parse_entry(record):
         caller, request, status, answer = parts
     else:
         marker, caller, request, status, answer = parts
-        require(marker == b"3")
+        require(marker in (b"3", b"4"))
+        generation = int(marker)
     # Exact re-encoding also rules out repeated object keys, which cannot
     # survive a JSON object round trip.
     operation, resource, key, body = json.loads(request)
@@ -105,19 +112,21 @@ def parse_entry(record):
         require(caller == encode([role, team]) and role in WRITERS[operation])
         require(isinstance(team, str) if role == "team" else team is None)
         actor = (role, team)
-    if operation not in ("exploited", "scans", "changes"):
+    if operation not in ("exploited", "scans", "changes", "amendments", "withdrawal"):
         require(resource is None)
     command = validate(operation, body, generation)
-    # A successful scan must echo the complete sorted request inventory.
-    # Check that part here, leaving the ordered replay to check the status
-    # and all fields dependent on previous writes.
+    # A late scan may echo a later inventory. Compare that response in
+    # full on the ordered side. The common case can validate rows here.
+    compact = False
     if operation == "scans" and status == b"200":
         inventory = b'"packages":' + inventory_bytes(command["versions"], generation == 1)
-        require(inventory in answer)
-        answer = answer.replace(inventory, b'"packages":[]', 1)
+        if inventory in answer:
+            compact = True
+            answer = answer.replace(inventory, b'"packages":[]', 1)
     # Only compact commands and answer fingerprints need to cross the process
     # boundary. The original bytes remain in the ordered compressed records.
-    return generation, actor, operation, resource, key, command, status, hashlib.sha256(answer).digest()
+    return (generation, actor, operation, resource, key, command, status,
+            compact, hashlib.sha256(answer).digest())
 
 
 def parse_batch(batch):
@@ -167,14 +176,15 @@ class History:
             return header + b']}'
         return b"".join((header, b'"', b'","'.join(self.records), b'"]}'))
 
-    def decide(self, actor, operation, resource, body):
+    def decide(self, actor, operation, resource, body, generation=4):
         try:
-            return self.fleet.execute(actor, operation, resource, body)
+            return self.fleet.execute(actor, operation, resource, body, generation)
         except Refusal as error:
             return error.response()
 
     def run(self, actor, operation, resource, key, body):
-        command = validate(operation, body)
+        eco = self.fleet.advisories[resource].package[0] if operation == "amendments" else None
+        command = validate(operation, body, advisory_eco=eco)
         request = encode([operation, resource, key, body])
         identity = (actor, key)
         if identity in self.retries:
@@ -185,7 +195,7 @@ class History:
 
         status, result = self.decide(actor, operation, resource, command)
         answer = response_bytes(result)
-        record = pack(b"\n".join((b"3", encode(actor), request, str(status).encode(), answer)))
+        record = pack(b"\n".join((b"4", encode(actor), request, str(status).encode(), answer)))
         self.retries[identity] = record
         self.append(record)
         return status, answer, record
@@ -200,40 +210,53 @@ class History:
         reset(seed)
         require(encode(seed) == seed_data)
         history = cls(seed, first)
-        # An imported Stage 2 journal may itself start with Stage 1 records.
-        # Direct Stage 1 transfers have no floor and keep the full timeline.
+        # Older formats do not contain their own end marker. Preserve both
+        # boundaries independently, including when no writes followed import.
         if source == PREVIOUS:
             records = [*records, MIGRATION]
-        boundary = records.index(MIGRATION) if MIGRATION in records else None
-        history.fleet.retain_history = boundary is None
+        elif source == THIRD:
+            records = [*records, KNOWLEDGE]
+        second = records.index(MIGRATION) if MIGRATION in records else None
+        third = records.index(KNOWLEDGE) if KNOWLEDGE in records else None
+        require(second is None or source != LEGACY)
+        require(third is None or source in (THIRD, FORMAT))
+        require(second is None or third is None or second < third)
         minimum = 1
         for index, entry in enumerate(entries(records[1:]), 1):
-            if entry is None:
-                require(source != LEGACY and index == boundary)
-                fleet = history.fleet
-                fleet.floor = fleet.day
-                fleet.retain_history = True
-                for dep in fleet.deployments.values():
-                    dep.save(fleet.floor)
-                history.append(MIGRATION)
+            if entry == MIGRATION:
+                require(index == second)
+                history.fleet.floor = history.fleet.day
+                history.append(entry)
                 minimum = 3
                 continue
-            generation, actor, operation, resource, key, command, status, fingerprint = entry
+            if entry == KNOWLEDGE:
+                require(index == third)
+                history.fleet.knowledge_floor = history.fleet.day
+                history.append(entry)
+                minimum = 4
+                continue
+            generation, actor, operation, resource, key, command, status, compact, fingerprint = entry
             require(generation >= minimum)
             if generation == 2:
-                require(boundary is not None and index < boundary)
-            if generation == 3:
-                require(source == FORMAT and (boundary is None or index > boundary))
+                require(second is not None and index < second)
+            elif generation == 3:
+                require(third is not None and index < third and (second is None or index > second))
+            elif generation == 4:
+                require(source == FORMAT and (second is None or index > second)
+                        and (third is None or index > third))
             minimum = generation
             require(actor in history.fleet.tokens)
             identity = (actor, key)
             require(identity not in history.retries)
             history.fleet.check_path(operation, resource)
+            if operation == "amendments":
+                validate(operation, command, generation, history.fleet.advisories[resource].package[0])
             # Replay even plan decisions. Comparing the exact wire bytes rejects
             # type coercions, duplicate fields and alternate status spellings.
-            actual, result = history.decide(actor, operation, resource, command)
+            actual, result = history.decide(actor, operation, resource, command, generation)
             require(status == str(actual).encode())
-            if operation == "scans" and actual == 200:
+            if compact:
+                require(result["deployment"].versions == command["versions"])
                 answer = deployment_shell(result["deployment"])
             else:
                 answer = response_bytes(result, generation)
@@ -246,7 +269,7 @@ class History:
     def imported(cls, document):
         fields(document, "format", "sha256", "records")
         source = document["format"]
-        require(source in (FORMAT, PREVIOUS, LEGACY) and isinstance(document["records"], list))
+        require(source in (FORMAT, THIRD, PREVIOUS, LEGACY) and isinstance(document["records"], list))
         require(all(isinstance(item, str) for item in document["records"]))
         records = [item.encode("ascii") for item in document["records"]]
         digest = hashlib.sha256(source.encode())
