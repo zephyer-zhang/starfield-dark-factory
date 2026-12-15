@@ -11,7 +11,9 @@ import multiprocessing
 import sqlite3
 import zlib
 
-from contract import Refusal, decode, encode, fields, require, reset, validate
+from contract import (Refusal, decode, encode, fields, integer, require, reset, validate,
+                      validate_release)
+from versions import ECOSYSTEMS
 from fleet import Fleet
 
 LEGACY_WRITERS = {"tokens": "ops", "releases": "feed", "advisories": "feed",
@@ -47,6 +49,32 @@ def inventory_bytes(versions, legacy):
     rows = [row_bytes(legacy, name[0], name[1], versions[name], None)
             for name in sorted(versions)]
     return b"[" + b",".join(rows) + b"]"
+
+
+def scan_request(resource, key, body):
+    # None of the three grammars admits '/'. An empty first field denotes
+    # omitted ecosystem, distinct from explicit plain for retry identity.
+    rows = ["/".join((p.get("ecosystem", ""), p["package"], p["version"]))
+            for p in body["packages"]]
+    return encode(["scans", resource, key, [body["day"], rows]])
+
+
+@lru_cache(maxsize=32768)
+def scan_item(text):
+    require(isinstance(text, str))
+    eco, name, version = text.split("/")
+    require(not eco or eco in ECOSYSTEMS)
+    return validate_release(eco or "plain", name, version)
+
+
+def scan_command(body):
+    require(isinstance(body, list) and len(body) == 2)
+    day, rows = body
+    integer(day)
+    require(isinstance(rows, list))
+    versions = dict(map(scan_item, rows))
+    require(len(versions) == len(rows))
+    return {"day": day, "versions": versions}
 
 
 def response_bytes(result, generation=4):
@@ -92,18 +120,19 @@ def parse_entry(record):
         return record
     parts = unpack(record).split(b"\n")
     generation = len(parts) - 2
+    compact = False
     if generation == 1:
         request, status, answer = parts
     elif generation == 2:
         caller, request, status, answer = parts
     else:
         marker, caller, request, status, answer = parts
-        require(marker in (b"3", b"4"))
-        generation = int(marker)
+        require(marker in (b"3", b"4", b"4s"))
+        compact = marker == b"4s"
+        generation = 4 if compact else int(marker)
     # Exact re-encoding also rules out repeated object keys, which cannot
     # survive a JSON object round trip.
     operation, resource, key, body = json.loads(request)
-    require(request == encode([operation, resource, key, body]))
     require(operation in WRITERS and isinstance(key, str) and 1 <= len(key) <= 200)
     if generation == 1:
         actor = (LEGACY_WRITERS[operation], None)
@@ -114,13 +143,17 @@ def parse_entry(record):
         actor = (role, team)
     if operation not in ("exploited", "scans", "changes", "amendments", "withdrawal"):
         require(resource is None)
-    command = validate(operation, body, generation)
-    # A late scan may echo a later inventory. Compare that response in
-    # full on the ordered side. The common case can validate rows here.
-    compact = False
-    if operation == "scans" and status == b"200":
-        inventory = b'"packages":' + inventory_bytes(command["versions"], generation == 1)
-        if inventory in answer:
+    require(request == encode([operation, resource, key, body]))
+    if compact:
+        require(operation == "scans" and status == b"200")
+    if generation == 4 and operation == "scans":
+        command = scan_command(body)
+    else:
+        command = validate(operation, body, generation)
+        if operation == "scans" and status == b"200":
+            # Older responses always echo the request's inventory.
+            inventory = b'"packages":' + inventory_bytes(command["versions"], generation == 1)
+            require(inventory in answer)
             compact = True
             answer = answer.replace(inventory, b'"packages":[]', 1)
     # Only compact commands and answer fingerprints need to cross the process
@@ -137,12 +170,19 @@ def parse_batch(batch):
 
 
 def entries(records):
-    # For large transfers pipeline independent decoding on the second CPU.
-    # Keep a short queue to absorb bursts of plan evaluation on the caller.
-    # State checks and mutations stay in the exact order of the journal.
-    if len(records) < 4096:
+    # Compact scan records decode directly into shared, interned tuples.
+    # Older journals contain full duplicate inventories and benefit from
+    # pipelining independent validation on the second CPU.
+    boundary = max((i for i, row in enumerate(records) if row in (MIGRATION, KNOWLEDGE)),
+                   default=-1)
+    if boundary < 4096:
         yield from map(parse_entry, records)
         return
+    yield from legacy_entries(records[:boundary])
+    yield from map(parse_entry, records[boundary:])
+
+
+def legacy_entries(records):
     with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn")) as pool:
         pending = deque()
         for offset in range(0, len(records), 256):
@@ -185,17 +225,32 @@ class History:
     def run(self, actor, operation, resource, key, body):
         eco = self.fleet.advisories[resource].package[0] if operation == "amendments" else None
         command = validate(operation, body, advisory_eco=eco)
-        request = encode([operation, resource, key, body])
         identity = (actor, key)
         if identity in self.retries:
-            original, status, answer = unpack(self.retries[identity]).split(b"\n")[-3:]
-            if original != request:
+            parts = unpack(self.retries[identity]).split(b"\n")
+            original, status, answer = parts[-3:]
+            modern = len(parts) == 5 and parts[0] in (b"4", b"4s")
+            expected = (scan_request(resource, key, body) if modern and operation == "scans"
+                        else encode([operation, resource, key, body]))
+            if original != expected:
                 raise Refusal(409, "idempotency_key_reuse")
+            if modern and parts[0] == b"4s":
+                answer = answer.replace(b"[]", inventory_bytes(command["versions"], False), 1)
             return int(status), answer, None
 
+        request = (scan_request(resource, key, body) if operation == "scans"
+                   else encode([operation, resource, key, body]))
         status, result = self.decide(actor, operation, resource, command)
-        answer = response_bytes(result)
-        record = pack(b"\n".join((b"4", encode(actor), request, str(status).encode(), answer)))
+        # Record the inventory once when the response echoes the command.
+        # A superseded late scan keeps its complete original answer instead.
+        if operation == "scans" and status == 200 and result["deployment"].last_scan == body["day"]:
+            marker = b"4s"
+            saved = deployment_shell(result["deployment"])
+            answer = saved.replace(b"[]", inventory_bytes(command["versions"], False), 1)
+        else:
+            marker = b"4"
+            saved = answer = response_bytes(result)
+        record = pack(b"\n".join((marker, encode(actor), request, str(status).encode(), saved)))
         self.retries[identity] = record
         self.append(record)
         return status, answer, record
@@ -255,8 +310,9 @@ class History:
             # type coercions, duplicate fields and alternate status spellings.
             actual, result = history.decide(actor, operation, resource, command, generation)
             require(status == str(actual).encode())
+            if operation == "scans" and actual == 200:
+                require(compact == (result["deployment"].last_scan == command["day"]))
             if compact:
-                require(result["deployment"].versions == command["versions"])
                 answer = deployment_shell(result["deployment"])
             else:
                 answer = response_bytes(result, generation)
