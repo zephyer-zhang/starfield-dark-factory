@@ -51,8 +51,8 @@ python -m harness usage <this repository> --out <this repository>/usage.json
 
 ## Presentation and video
 
-- Presentation: **[PRESENTATION.pdf](PRESENTATION.pdf)**
-- Demo video: **[YouTube link — see submission form]** (room recording, a handoff between seats, and the result)
+- Presentation: **[PRESENTATION.pdf](PRESENTATION.pdf)** (11 slides)
+- Demo video: **[Westwind Labs — Dark Factory 2026 — Exposure](https://youtu.be/ofscR0ulZEM)** — unlisted, 4 min 23 s. A local copy is in this repository: [DEMO.mp4](DEMO.mp4). It uses footage of the judged BAND Desktop room (a dispatch, a handoff between seats, verification, the four frozen stages) with narration.
 - Event submission: submitted via the Starfield Labs event hub form.
 
 ## A note on the run
